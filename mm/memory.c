@@ -3753,7 +3753,6 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 	struct swap_info_struct *si = NULL;
 	swp_entry_t entry;
 	pte_t pte;
-	int locked;
 	int exclusive = 0;
 	vm_fault_t ret = 0;
 	void *shadow = NULL;
@@ -3885,14 +3884,8 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		goto out_release;
 	}
 
-	trace_android_vh_do_swap_page_lock_check(page, vmf);
-	locked = lock_page_or_retry(page, vma->vm_mm, vmf->flags);
-
+	lock_page(page);
 	delayacct_clear_flag(current, DELAYACCT_PF_SWAPIN);
-	if (!locked) {
-		ret |= VM_FAULT_RETRY;
-		goto out_release;
-	}
 
 	/*
 	 * Make sure try_to_free_swap or reuse_swap_page or swapoff did not
