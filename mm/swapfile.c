@@ -1089,6 +1089,16 @@ int get_swap_pages(int n_goal, swp_entry_t swp_entries[], int entry_size)
 	if (si) {
 		spin_lock(&si->lock);
 		if (unlikely(!si->highest_bit || !(si->flags & SWP_WRITEOK))) {
+			/*
+			 * The device is full or being swapped off.  Drop it from
+			 * the avail list: swap_range_free() adds it back when space
+			 * is freed, and add_to_avail_list() must never see a node
+			 * that is still linked.
+			 */
+			spin_lock(&swap_avail_lock);
+			if (!plist_node_empty(&si->avail_lists[numa_node_id()]))
+				__del_from_avail_list(si);
+			spin_unlock(&swap_avail_lock);
 			spin_unlock(&si->lock);
 			goto check_out;
 		}
