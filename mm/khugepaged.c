@@ -121,6 +121,14 @@ static struct khugepaged_scan khugepaged_scan = {
 	.mm_head = LIST_HEAD_INIT(khugepaged_scan.mm_head),
 };
 
+/*
+ * Read-only file THP is opt-in.  Collapsing executable file mappings
+ * changes page cache pages that the filesystem may still be working on,
+ * which is not safe to do unconditionally on every filesystem, so keep it
+ * off until userspace asks for it.
+ */
+static bool khugepaged_file_thp __read_mostly;
+
 #ifdef CONFIG_SYSFS
 static ssize_t scan_sleep_millisecs_show(struct kobject *kobj,
 					 struct kobj_attribute *attr,
@@ -325,6 +333,24 @@ static struct kobj_attribute khugepaged_max_ptes_shared_attr =
 	__ATTR(max_ptes_shared, 0644, khugepaged_max_ptes_shared_show,
 	       khugepaged_max_ptes_shared_store);
 
+static ssize_t file_thp_show(struct kobject *kobj, struct kobj_attribute *attr,
+			     char *buf)
+{
+	return sprintf(buf, "%d\n", khugepaged_file_thp);
+}
+
+static ssize_t file_thp_store(struct kobject *kobj, struct kobj_attribute *attr,
+			      const char *buf, size_t count)
+{
+	int err;
+
+	err = kstrtobool(buf, &khugepaged_file_thp);
+	return err ? err : count;
+}
+
+static struct kobj_attribute file_thp_attr =
+	__ATTR(file_thp, 0644, file_thp_show, file_thp_store);
+
 static struct attribute *khugepaged_attr[] = {
 	&khugepaged_defrag_attr.attr,
 	&khugepaged_max_ptes_none_attr.attr,
@@ -335,6 +361,7 @@ static struct attribute *khugepaged_attr[] = {
 	&full_scans_attr.attr,
 	&scan_sleep_millisecs_attr.attr,
 	&alloc_sleep_millisecs_attr.attr,
+	&file_thp_attr.attr,
 	NULL,
 };
 
@@ -458,8 +485,8 @@ static bool hugepage_vma_check(struct vm_area_struct *vma,
 		return false;
 
 	/* Only regular file is valid */
-	if (IS_ENABLED(CONFIG_READ_ONLY_THP_FOR_FS) && vma->vm_file &&
-	    (vm_flags & VM_EXEC)) {
+	if (IS_ENABLED(CONFIG_READ_ONLY_THP_FOR_FS) && khugepaged_file_thp &&
+	    vma->vm_file && (vm_flags & VM_EXEC)) {
 		struct inode *inode = vma->vm_file->f_inode;
 
 		return !inode_is_open_for_write(inode) &&
