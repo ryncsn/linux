@@ -135,7 +135,7 @@ static inline bool mapping_thp_support(struct address_space *mapping)
 static inline int filemap_nr_thps(struct address_space *mapping)
 {
 #ifdef CONFIG_READ_ONLY_THP_FOR_FS
-	return atomic_read(&mapping->nr_thps);
+	return atomic_long_read(&mapping->nr_thps);
 #else
 	return 0;
 #endif
@@ -145,7 +145,7 @@ static inline void filemap_nr_thps_inc(struct address_space *mapping)
 {
 #ifdef CONFIG_READ_ONLY_THP_FOR_FS
 	if (!mapping_thp_support(mapping))
-		atomic_inc(&mapping->nr_thps);
+		atomic_long_inc(&mapping->nr_thps);
 #else
 	WARN_ON_ONCE(1);
 #endif
@@ -155,7 +155,7 @@ static inline void filemap_nr_thps_dec(struct address_space *mapping)
 {
 #ifdef CONFIG_READ_ONLY_THP_FOR_FS
 	if (!mapping_thp_support(mapping))
-		atomic_dec(&mapping->nr_thps);
+		atomic_long_dec(&mapping->nr_thps);
 #else
 	WARN_ON_ONCE(1);
 #endif

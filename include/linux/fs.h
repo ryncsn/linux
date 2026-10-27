@@ -475,10 +475,6 @@ struct address_space {
 	struct rw_semaphore	invalidate_lock;
 	gfp_t			gfp_mask;
 	atomic_t		i_mmap_writable;
-#ifdef CONFIG_READ_ONLY_THP_FOR_FS
-	/* number of thp, only for non-shmem files */
-	atomic_t		nr_thps;
-#endif
 	struct rb_root_cached	i_mmap;
 	struct rw_semaphore	i_mmap_rwsem;
 	unsigned long		nrpages;
@@ -493,7 +489,21 @@ struct address_space {
 	ANDROID_KABI_RESERVE(1);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
+#ifdef CONFIG_READ_ONLY_THP_FOR_FS
+	/*
+	 * Read-only file THP needs a page cache THP counter, but adding a
+	 * field would grow this struct (272 -> 280 bytes) and shift i_mmap
+	 * and everything after it, which is a GKI ABI break.  Keep the
+	 * fourth reserve slot and let the counter share it: same size,
+	 * alignment, offset and field name as without the feature.
+	 */
+	union {
+		ANDROID_KABI_RESERVE(4);
+		atomic_long_t nr_thps;
+	};
+#else
 	ANDROID_KABI_RESERVE(4);
+#endif
 } __attribute__((aligned(sizeof(long)))) __randomize_layout;
 	/*
 	 * On most architectures that alignment is already the case; but
