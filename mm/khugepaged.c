@@ -122,12 +122,12 @@ static struct khugepaged_scan khugepaged_scan = {
 };
 
 /*
- * Read-only file THP is opt-in.  Collapsing executable file mappings
- * changes page cache pages that the filesystem may still be working on,
- * which is not safe to do unconditionally on every filesystem, so keep it
- * off until userspace asks for it.
+ * Read-only file THP.  Enabled by default now that the page cache THP
+ * counter no longer perturbs struct address_space (see ANDROID_KABI_USE
+ * in fs.h); the switch stays writable so the feature can be turned off at
+ * runtime without a rebuild if a filesystem misbehaves.
  */
-static bool khugepaged_file_thp __read_mostly;
+static bool khugepaged_file_thp __read_mostly = true;
 
 #ifdef CONFIG_SYSFS
 static ssize_t scan_sleep_millisecs_show(struct kobject *kobj,
