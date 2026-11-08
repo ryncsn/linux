@@ -4912,8 +4912,8 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 	gen = lru_gen_from_seq(lrugen->min_seq[type]);
 
 	for (i = MAX_NR_ZONES; i > 0; i--) {
-		LIST_HEAD(moved);
-		int skipped_zone = 0;
+		LIST_HEAD(folios_skipped);
+		long skipped_zone = 0;
 		int zone = (sc->reclaim_idx + i) % MAX_NR_ZONES;
 		struct list_head *head = &lrugen->folios[gen][type][zone];
 
@@ -4934,7 +4934,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 				list_add(&folio->lru, list);
 				isolated += delta;
 			} else {
-				list_move(&folio->lru, &moved);
+				list_move(&folio->lru, &folios_skipped);
 				skipped_zone += delta;
 			}
 
@@ -4942,8 +4942,8 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 				break;
 		}
 
-		if (skipped_zone) {
-			list_splice(&moved, head);
+		if (!list_empty(&folios_skipped)) {
+			list_splice(&folios_skipped, head);
 			__count_zid_vm_events(PGSCAN_SKIP, zone, skipped_zone);
 			skipped += skipped_zone;
 		}
