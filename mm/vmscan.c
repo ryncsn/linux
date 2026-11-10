@@ -3388,6 +3388,56 @@ static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
  *                          the aging
  ******************************************************************************/
 
+/*
+ * When moving folios between gens in batch, try batch the related updates
+ * to reduce overhead. Unlike lru_gen_mm_walk which covers lazy promotion,
+ * this covers physical movement from one single gen to another target gen.
+ */
+struct lru_gen_sort_batch {
+	int gen;
+	int old_gen;
+	long nr_moved;
+};
+
+static void lru_gen_flush_sort_batch(struct lruvec *lruvec,
+		int type, int zone, struct lru_gen_sort_batch *bt)
+{
+	long nr_moved = bt->nr_moved;
+	int old_gen = bt->old_gen, gen = bt->gen;
+	struct lru_gen_folio *lrugen = &lruvec->lrugen;
+	enum lru_list lru = type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON;
+
+	VM_WARN_ON_ONCE(old_gen >= MAX_NR_GENS || gen >= MAX_NR_GENS);
+
+	if (nr_moved) {
+		WRITE_ONCE(lrugen->nr_pages[old_gen][type][zone],
+			   lrugen->nr_pages[old_gen][type][zone] - nr_moved);
+		WRITE_ONCE(lrugen->nr_pages[gen][type][zone],
+			   lrugen->nr_pages[gen][type][zone] + nr_moved);
+
+		if (!lru_gen_is_active(lruvec, old_gen) && lru_gen_is_active(lruvec, gen)) {
+			__update_lru_size(lruvec, lru, zone, -nr_moved);
+			__update_lru_size(lruvec, lru + LRU_ACTIVE, zone, nr_moved);
+		}
+
+		bt->nr_moved = 0;
+	}
+}
+
+static void lru_gen_try_move_batch(struct lruvec *lruvec, struct folio *folio,
+		int old_gen, int gen, struct lru_gen_sort_batch *bt)
+{
+	int type = folio_is_file_lru(folio);
+	int zone = folio_zonenum(folio);
+
+	if (bt->nr_moved && (bt->gen != gen || bt->old_gen != old_gen))
+		lru_gen_flush_sort_batch(lruvec, type, zone, bt);
+
+	bt->gen = gen;
+	bt->old_gen = old_gen;
+	bt->nr_moved += folio_nr_pages(folio);
+}
+
 /* promote pages accessed through page tables */
 static int folio_update_gen(struct folio *folio, int new_gen, int *type,
 			    const vma_flags_t *vma_flags)
@@ -3451,7 +3501,8 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
 }
 
 /* protect pages accessed multiple times through file descriptors */
-static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio)
+static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio,
+		struct lru_gen_sort_batch *bt)
 {
 	int type = folio_is_file_lru(folio);
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
@@ -3460,7 +3511,7 @@ static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio)
 
 	new_gen = __folio_inc_gen(folio, old_gen, &gen_increased);
 	if (gen_increased)
-		lru_gen_update_size(lruvec, folio, old_gen, new_gen);
+		lru_gen_try_move_batch(lruvec, folio, old_gen, new_gen, bt);
 	return new_gen;
 }
 
@@ -4818,7 +4869,7 @@ void lru_gen_reparent_memcg(struct mem_cgroup *memcg, struct mem_cgroup *parent,
  ******************************************************************************/
 
 static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_control *sc,
-		       int tier_idx)
+		       int tier_idx, struct lru_gen_sort_batch *bt)
 {
 	int gen = folio_lru_gen(folio);
 	int type = folio_is_file_lru(folio);
@@ -4843,7 +4894,7 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 
 	/* protected */
 	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
-		gen = folio_inc_gen(lruvec, folio);
+		gen = folio_inc_gen(lruvec, folio, bt);
 		list_move(&folio->lru, &lrugen->folios[gen][type][zone]);
 
 		/* don't count the workingset being lazily promoted */
@@ -4858,7 +4909,7 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 
 	/* ineligible */
 	if (zone > sc->reclaim_idx) {
-		gen = folio_inc_gen(lruvec, folio);
+		gen = folio_inc_gen(lruvec, folio, bt);
 		list_move_tail(&folio->lru, &lrugen->folios[gen][type][zone]);
 		return true;
 	}
@@ -4916,6 +4967,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 		long skipped_zone = 0;
 		int zone = (sc->reclaim_idx + i) % MAX_NR_ZONES;
 		struct list_head *head = &lrugen->folios[gen][type][zone];
+		struct lru_gen_sort_batch bt = {};
 
 		while (!list_empty(head)) {
 			struct folio *folio = lru_to_folio(head);
@@ -4928,7 +4980,7 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 
 			scanned += delta;
 
-			if (sort_folio(lruvec, folio, sc, tier))
+			if (sort_folio(lruvec, folio, sc, tier, &bt))
 				sorted += delta;
 			else if (isolate_folio(lruvec, folio, sc)) {
 				list_add(&folio->lru, list);
@@ -4947,6 +4999,8 @@ static int scan_folios(unsigned long nr_to_scan, struct lruvec *lruvec,
 			__count_zid_vm_events(PGSCAN_SKIP, zone, skipped_zone);
 			skipped += skipped_zone;
 		}
+
+		lru_gen_flush_sort_batch(lruvec, type, zone, &bt);
 
 		if (scanned >= nr_to_scan)
 			break;
