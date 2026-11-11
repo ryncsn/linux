@@ -3392,11 +3392,14 @@ static bool positive_ctrl_err(struct ctrl_pos *sp, struct ctrl_pos *pv)
  * When moving folios between gens in batch, try batch the related updates
  * to reduce overhead. Unlike lru_gen_mm_walk which covers lazy promotion,
  * this covers physical movement from one single gen to another target gen.
+ * nr_protected[] batches the protected[] counter, one delta per tier; the
+ * deltas belong to the gen the folios left, i.e., old_gen.
  */
 struct lru_gen_sort_batch {
 	int gen;
 	int old_gen;
 	long nr_moved;
+	long nr_protected[MAX_NR_TIERS];
 };
 
 static void lru_gen_flush_sort_batch(struct lruvec *lruvec,
@@ -3406,6 +3409,7 @@ static void lru_gen_flush_sort_batch(struct lruvec *lruvec,
 	int old_gen = bt->old_gen, gen = bt->gen;
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 	enum lru_list lru = type ? LRU_INACTIVE_FILE : LRU_INACTIVE_ANON;
+	int hist, tier;
 
 	VM_WARN_ON_ONCE(old_gen >= MAX_NR_GENS || gen >= MAX_NR_GENS);
 
@@ -3422,6 +3426,18 @@ static void lru_gen_flush_sort_batch(struct lruvec *lruvec,
 
 		bt->nr_moved = 0;
 	}
+
+	hist = lru_hist_from_gen(old_gen);
+	for (tier = 0; tier < MAX_NR_TIERS; tier++) {
+		long delta = bt->nr_protected[tier];
+
+		if (!delta)
+			continue;
+
+		bt->nr_protected[tier] = 0;
+		WRITE_ONCE(lrugen->protected[hist][type][tier],
+			   lrugen->protected[hist][type][tier] + delta);
+	}
 }
 
 static void lru_gen_try_move_batch(struct lruvec *lruvec, struct folio *folio,
@@ -3436,6 +3452,14 @@ static void lru_gen_try_move_batch(struct lruvec *lruvec, struct folio *folio,
 	bt->gen = gen;
 	bt->old_gen = old_gen;
 	bt->nr_moved += folio_nr_pages(folio);
+}
+
+/* batch the protected[] delta of a folio that is leaving old_gen */
+static void lru_gen_try_protect_batch(struct folio *folio, int old_gen,
+		int tier, struct lru_gen_sort_batch *bt)
+{
+	bt->old_gen = old_gen;
+	bt->nr_protected[tier] += folio_nr_pages(folio);
 }
 
 /* promote pages accessed through page tables */
@@ -3502,16 +3526,26 @@ static int __folio_inc_gen(struct folio *folio, int old_gen, bool *increased)
 
 /* protect pages accessed multiple times through file descriptors */
 static int folio_inc_gen(struct lruvec *lruvec, struct folio *folio,
-		struct lru_gen_sort_batch *bt)
+		bool protected, struct lru_gen_sort_batch *bt)
 {
 	int type = folio_is_file_lru(folio);
+	/* __folio_inc_gen() below clears the refs, so sample them first */
+	int refs = folio_lru_refs(folio);
+	bool workingset = folio_test_workingset(folio);
+	int tier = lru_tier_from_refs(refs, workingset);
 	struct lru_gen_folio *lrugen = &lruvec->lrugen;
 	int new_gen, old_gen = lru_gen_from_seq(lrugen->min_seq[type]);
 	bool gen_increased;
 
 	new_gen = __folio_inc_gen(folio, old_gen, &gen_increased);
+
 	if (gen_increased)
 		lru_gen_try_move_batch(lruvec, folio, old_gen, new_gen, bt);
+
+	/* don't count the workingset being lazily promoted */
+	if (protected && refs + workingset != BIT(LRU_REFS_WIDTH) + 1)
+		lru_gen_try_protect_batch(folio, old_gen, tier, bt);
+
 	return new_gen;
 }
 
@@ -4874,7 +4908,6 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 	int gen = folio_lru_gen(folio);
 	int type = folio_is_file_lru(folio);
 	int zone = folio_zonenum(folio);
-	int delta = folio_nr_pages(folio);
 	int refs = folio_lru_refs(folio);
 	bool workingset = folio_test_workingset(folio);
 	int tier = lru_tier_from_refs(refs, workingset);
@@ -4894,22 +4927,14 @@ static bool sort_folio(struct lruvec *lruvec, struct folio *folio, struct scan_c
 
 	/* protected */
 	if (tier > tier_idx || refs + workingset == BIT(LRU_REFS_WIDTH) + 1) {
-		gen = folio_inc_gen(lruvec, folio, bt);
+		gen = folio_inc_gen(lruvec, folio, true, bt);
 		list_move(&folio->lru, &lrugen->folios[gen][type][zone]);
-
-		/* don't count the workingset being lazily promoted */
-		if (refs + workingset != BIT(LRU_REFS_WIDTH) + 1) {
-			int hist = lru_hist_from_seq(lrugen->min_seq[type]);
-
-			WRITE_ONCE(lrugen->protected[hist][type][tier],
-				   lrugen->protected[hist][type][tier] + delta);
-		}
 		return true;
 	}
 
 	/* ineligible */
 	if (zone > sc->reclaim_idx) {
-		gen = folio_inc_gen(lruvec, folio, bt);
+		gen = folio_inc_gen(lruvec, folio, false, bt);
 		list_move_tail(&folio->lru, &lrugen->folios[gen][type][zone]);
 		return true;
 	}
