@@ -55,7 +55,13 @@ static void __dump_page(struct page *page)
 	 * state for debugging, it should be fine to accept a bit of
 	 * inaccuracy here due to racing.
 	 */
-	bool page_cma = is_migrate_cma_page(page);
+	/*
+	 * A corrupt page carries an arbitrary pfn; __pfn_to_section() then
+	 * returns NULL and section_to_usemap() would dereference it, turning a
+	 * "bad page state" report into a fatal oops.  Only ask for the
+	 * pageblock migratetype when the pfn is actually valid.
+	 */
+	bool page_cma = pfn_valid(page_to_pfn(page)) && is_migrate_cma_page(page);
 	int mapcount;
 	char *type = "";
 
@@ -181,7 +187,12 @@ void dump_page(struct page *page, const char *reason)
 		__dump_page(page);
 	if (reason)
 		pr_warn("page dumped because: %s\n", reason);
-	dump_page_owner(page);
+	/*
+	 * lookup_page_ext() dereferences __pfn_to_section(pfn) unconditionally,
+	 * so it must not be reached with a corrupt page and an invalid pfn.
+	 */
+	if (pfn_valid(page_to_pfn(page)))
+		dump_page_owner(page);
 }
 EXPORT_SYMBOL(dump_page);
 
