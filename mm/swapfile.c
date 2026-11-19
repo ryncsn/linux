@@ -1283,7 +1283,24 @@ static void swap_entry_free(struct swap_info_struct *p, swp_entry_t entry)
 
 	ci = lock_cluster(p, offset);
 	count = p->swap_map[offset];
-	VM_BUG_ON(count != SWAP_HAS_CACHE);
+
+	/*
+	 * This call only drops the swap cache reference, so the map entry
+	 * must be exactly SWAP_HAS_CACHE.  That used to be asserted with
+	 * VM_BUG_ON(), which compiles to nothing without CONFIG_DEBUG_VM;
+	 * on a double or stale free the code would then zero the entry,
+	 * drop a cluster reference and free the range a second time,
+	 * corrupting the range and cluster accounting.  Leak the slot and
+	 * report it instead - one compare against a value already in a
+	 * register.
+	 */
+	if (unlikely(count != SWAP_HAS_CACHE)) {
+		pr_err_ratelimited("%s: bogus swap cache entry %#lx (swap_map %#x)\n",
+				   __func__, entry.val, count);
+		unlock_cluster(ci);
+		return;
+	}
+
 	p->swap_map[offset] = 0;
 	dec_cluster_info_page(p, p->cluster_info, offset);
 	unlock_cluster(ci);
@@ -1384,15 +1401,38 @@ void swapcache_free_entries(swp_entry_t *entries, int n)
 	p = NULL;
 
 	for (i = 0; i < n; ++i) {
-		p = swap_info[swp_type(entries[i])];
+		swp_entry_t entry = entries[i];
+		unsigned long offset = swp_offset(entry);
+		unsigned int type = swp_type(entry);
+
+		/*
+		 * swp_type() returns seven bits, so a corrupted entry can
+		 * name a slot past MAX_SWAPFILES and index swap_info[] out
+		 * of bounds; swp_offset() is only masked to the encoding
+		 * width, so it can run past the device and index swap_map[]
+		 * (or the cluster array in swap_entry_free()) out of
+		 * bounds.  Reject both before dereferencing anything: two
+		 * well-predicted compares on an otherwise very cheap path.
+		 */
+		if (unlikely(type >= MAX_SWAPFILES)) {
+			pr_err_ratelimited("%s: bad swap type %u (entry %#lx)\n",
+					   __func__, type, entry.val);
+			continue;
+		}
+		p = swap_info[type];
 		if (p != prev) {
 			if (prev != NULL)
 				spin_unlock(&prev->lock);
 			if (p != NULL)
 				spin_lock(&p->lock);
 		}
-		if (p)
-			swap_entry_free(p, entries[i]);
+		if (likely(p)) {
+			if (likely(offset < p->max))
+				swap_entry_free(p, entry);
+			else
+				pr_err_ratelimited("%s: bad swap offset %#lx (entry %#lx)\n",
+						   __func__, offset, entry.val);
+		}
 		prev = p;
 	}
 	if (p)
