@@ -90,16 +90,18 @@ static struct plist_head *swap_avail_heads;
 static DEFINE_SPINLOCK(swap_avail_lock);
 
 /*
- * The highest-priority enabled swap device.  Android normally has exactly
- * one, and get_swap_pages() deliberately ignores any additional devices.
- * It lets the allocator use the device directly, without taking
- * swap_avail_lock or walking the swap_avail_heads priority lists.
+ * The highest-priority enabled swap device.  There is only ever one swap
+ * device on this platform, and get_swap_pages() deliberately ignores any
+ * additional ones: it goes straight to this one instead of walking the
+ * swap_avail_heads priority lists, which are kept up to date but no longer
+ * consulted for allocation.
  *
  * Updated with swap_lock held whenever swap_active_head changes; read
  * locklessly via READ_ONCE().  A swap_info_struct is never freed once
  * published in swap_info[], so a stale pointer can only refer to a
- * device that is being swapped off, which is detected by checking
- * SWP_WRITEOK under si->lock.
+ * device that is being swapped off or has been swapped off and not yet
+ * replaced, which is detected under si->lock: swapoff() clears SWP_WRITEOK
+ * and swap_range_alloc() clears highest_bit when the device fills up.
  */
 static struct swap_info_struct *single_swap;
 
@@ -718,15 +720,27 @@ static void swap_range_alloc(struct swap_info_struct *si, unsigned long offset,
 			     unsigned int nr_entries)
 {
 	unsigned int end = offset + nr_entries - 1;
+	bool top_of_window = (end == si->highest_bit);
 
 	if (offset == si->lowest_bit)
 		si->lowest_bit += nr_entries;
-	if (end == si->highest_bit)
+	if (top_of_window)
 		WRITE_ONCE(si->highest_bit, si->highest_bit - nr_entries);
 	si->inuse_pages += nr_entries;
 	if (si->inuse_pages == si->pages) {
 		si->lowest_bit = si->max;
 		si->highest_bit = 0;
+		del_from_avail_list(si);
+	} else if (top_of_window && !si->highest_bit) {
+		/*
+		 * The allocation ended exactly at the top of the scan window and
+		 * dropped highest_bit to 0 while slots below it are still free.
+		 * scan_swap_map_slots() refuses to scan when highest_bit is 0, so
+		 * the device is full as far as allocation goes, but the next
+		 * swap_range_free() would see was_full and call
+		 * add_to_avail_list() on a node that is still linked.  Take the
+		 * device off the avail list here, where the transition happens.
+		 */
 		del_from_avail_list(si);
 	}
 }
@@ -1088,17 +1102,13 @@ int get_swap_pages(int n_goal, swp_entry_t swp_entries[], int entry_size)
 	si = READ_ONCE(single_swap);
 	if (si) {
 		spin_lock(&si->lock);
+		/*
+		 * Full or being swapped off.  It has already been dropped from
+		 * the avail list by swap_range_alloc() / swapoff(), and
+		 * swap_range_free() re-adds it once space is freed; nothing to
+		 * fix up here.
+		 */
 		if (unlikely(!si->highest_bit || !(si->flags & SWP_WRITEOK))) {
-			/*
-			 * The device is full or being swapped off.  Drop it from
-			 * the avail list: swap_range_free() adds it back when space
-			 * is freed, and add_to_avail_list() must never see a node
-			 * that is still linked.
-			 */
-			spin_lock(&swap_avail_lock);
-			if (!plist_node_empty(&si->avail_lists[numa_node_id()]))
-				__del_from_avail_list(si);
-			spin_unlock(&swap_avail_lock);
 			spin_unlock(&si->lock);
 			goto check_out;
 		}
