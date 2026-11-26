@@ -5787,7 +5787,14 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 	blk_start_plug(&plug);
 
-	set_mm_walk(NULL, false);
+	/*
+	 * This is also kswapd's global reclaim path, and try_to_shrink_lruvec()
+	 * may age from here without going through lru_gen_age_node().  Give
+	 * kswapd the embedded per-pgdat walk, otherwise set_mm_walk(NULL, true)
+	 * in try_to_inc_max_seq() allocates one that clear_mm_walk() never frees
+	 * for kswapd.
+	 */
+	set_mm_walk(current_is_kswapd() ? lruvec_pgdat(lruvec) : NULL, false);
 
 	if (try_to_shrink_lruvec(lruvec, sc))
 		; /* Memcg rotation is done by iteration */
