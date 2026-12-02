@@ -4446,6 +4446,7 @@ static int mem_cgroup_css_online(struct cgroup_subsys_state *css)
 			objcg->is_root = true;
 
 		objcg->memcg = memcg;
+		objcg->nid = nid;
 		rcu_assign_pointer(memcg->nodeinfo[nid]->objcg, objcg);
 		obj_cgroup_get(objcg);
 		memcg->nodeinfo[nid]->orig_objcg = objcg;

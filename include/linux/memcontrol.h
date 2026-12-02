@@ -193,6 +193,13 @@ struct obj_cgroup {
 		struct rcu_head rcu;
 	};
 	bool is_root;
+	/*
+	 * The node of the objects charged through this objcg.  It is only used
+	 * to pick the lruvec out of @memcg: an objcg and the lruvec it
+	 * charges are both per (memcg, node), so this goes away if the two
+	 * are merged.
+	 */
+	int nid;
 };
 
 /*
@@ -410,6 +417,15 @@ static inline struct mem_cgroup *obj_cgroup_memcg(const struct obj_cgroup *objcg
 {
 	lockdep_assert_once(rcu_read_lock_held() || lockdep_is_held(&cgroup_mutex));
 	return objcg ? READ_ONCE(objcg->memcg) : NULL;
+}
+
+/*
+ * Obj cgroups are allocated one per node.  A reference to an objcg therefore
+ * also identifies the NUMA node of the object it is charged to.
+ */
+static inline int obj_cgroup_nid(const struct obj_cgroup *objcg)
+{
+	return objcg->nid;
 }
 
 /*
@@ -1119,6 +1135,11 @@ static inline bool mem_cgroup_shrink_is_root(const struct shrink_control *sc)
 static inline bool obj_cgroup_is_root(const struct obj_cgroup *objcg)
 {
 	return true;
+}
+
+static inline int obj_cgroup_nid(const struct obj_cgroup *objcg)
+{
+	return 0;
 }
 
 static inline bool mem_cgroup_disabled(void)
