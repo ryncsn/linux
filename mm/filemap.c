@@ -4752,7 +4752,7 @@ static void filemap_cachestat(struct address_space *mapping,
 				 * invalidation, so there might not be
 				 * a shadow in the swapcache (yet).
 				 */
-				shadow = swap_cache_get_shadow(swp);
+				shadow = swap_cache_get_shadow(swp, NULL);
 				if (!shadow)
 					goto resched;
 			}

@@ -5,11 +5,11 @@
 #include <linux/atomic.h> /* for atomic_long_t */
 #include <linux/mm.h> /* for PAGE_SHIFT */
 #include <linux/memcontrol.h> /* for mem_cgroup_swappiness() */
+#include <linux/objcg_map.h>
 #include <linux/swap.h> /* for MAX_SWAPFILES_SHIFT, struct swap_info_struct */
 
 struct mempolicy;
 struct swap_iocb;
-struct swap_memcg_table;
 struct swap_io_ctx;
 
 #if defined(MAX_POSSIBLE_PHYSMEM_BITS)
@@ -59,7 +59,7 @@ struct swap_cluster_info {
 	atomic_long_t __rcu *table;	/* Swap table entries, see mm/swap_table.h */
 	unsigned int *extend_table;	/* For large swap count, protected by ci->lock */
 #ifdef CONFIG_MEMCG
-	struct swap_memcg_table *memcg_table;	/* Swap table entries' cgroup record */
+	struct objcg_maps objcg_maps;	/* Swap table entries' cgroup record */
 #endif
 #if !SWAP_TABLE_HAS_ZEROFLAG
 	unsigned long *zero_bitmap;
@@ -311,7 +311,7 @@ static inline bool folio_matches_swap_entry(const struct folio *folio,
  */
 bool swap_cache_has_folio(swp_entry_t entry);
 struct folio *swap_cache_get_folio(swp_entry_t entry);
-void *swap_cache_get_shadow(swp_entry_t entry);
+void *swap_cache_get_shadow(swp_entry_t entry, struct obj_cgroup **objcgp);
 void swap_cache_del_folio(struct folio *folio);
 struct folio *__swap_cache_alloc_folio(swp_entry_t target_entry, gfp_t gfp_mask,
 				       unsigned long orders, struct vm_fault *vmf,
@@ -468,7 +468,8 @@ static inline struct folio *swap_cache_get_folio(swp_entry_t entry)
 	return NULL;
 }
 
-static inline void *swap_cache_get_shadow(swp_entry_t entry)
+static inline void *swap_cache_get_shadow(swp_entry_t entry,
+					       struct obj_cgroup **objcgp)
 {
 	return NULL;
 }

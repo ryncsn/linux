@@ -11,11 +11,6 @@ struct swap_table {
 	atomic_long_t entries[SWAPFILE_CLUSTER];
 };
 
-/* For storing memcg private id */
-struct swap_memcg_table {
-	unsigned short id[SWAPFILE_CLUSTER];
-};
-
 #define SWP_TABLE_USE_PAGE (sizeof(struct swap_table) == PAGE_SIZE)
 
 /*
@@ -45,7 +40,7 @@ struct swap_memcg_table {
  *   part might be all 0 if the working shadow info is absent. In such a case,
  *   we still want to keep the shadow format as a placeholder.
  *
- *   Memcg ID is embedded in SHADOW_VAL.
+ *   The cgroup owning the slot is recorded in the cluster's objcg_maps.
  *
  * - PFN: Swap slot is in use, and cached. Memcg info is recorded on the page
  *   struct.
@@ -323,60 +318,86 @@ static inline void __swap_table_clear_zero(struct swap_cluster_info *ci,
 }
 
 #ifdef CONFIG_MEMCG
-static inline void __swap_cgroup_set(struct swap_cluster_info *ci,
-		unsigned int ci_off, unsigned long nr, unsigned short id)
+/*
+ * Record @objcg as the owner of @nr slots.  Either all slots are recorded
+ * or none is, so that a failed allocation can be rolled back cleanly.
+ * The caller must hold the cluster lock.
+ */
+static inline int __swap_cgroup_set(struct swap_cluster_info *ci,
+		unsigned int ci_off, unsigned long nr, struct obj_cgroup *objcg)
 {
+	unsigned int start = ci_off, end = ci_off + nr;
+	int ret;
+
 	lockdep_assert_held(&ci->lock);
-	VM_WARN_ON_ONCE(ci_off >= SWAPFILE_CLUSTER);
-	if (WARN_ON_ONCE(!ci->memcg_table))
-		return;
-	do {
-		ci->memcg_table->id[ci_off++] = id;
-	} while (--nr);
+	VM_WARN_ON_ONCE(end > SWAPFILE_CLUSTER);
+	for (; ci_off < end; ci_off++) {
+		ret = objcg_maps_set(&ci->objcg_maps, ci_off, objcg,
+				     SWAPFILE_CLUSTER, GFP_ATOMIC);
+		if (unlikely(ret)) {
+			while (ci_off > start)
+				objcg_maps_clear(&ci->objcg_maps, --ci_off,
+						 SWAPFILE_CLUSTER);
+			return ret;
+		}
+	}
+	return 0;
 }
 
-static inline unsigned short __swap_cgroup_get(struct swap_cluster_info *ci,
-					       unsigned int ci_off)
+/*
+ * The cluster lock protects writers; readers are lockless under the RCU
+ * read lock, which objcg_maps_get() only needs for the map's lifetime.
+ */
+static inline struct obj_cgroup *__swap_cgroup_get(struct swap_cluster_info *ci,
+						   unsigned int ci_off)
 {
-	lockdep_assert_held(&ci->lock);
 	VM_WARN_ON_ONCE(ci_off >= SWAPFILE_CLUSTER);
-	if (unlikely(!ci->memcg_table))
-		return 0;
-	return ci->memcg_table->id[ci_off];
+	return objcg_maps_get(&ci->objcg_maps, ci_off);
 }
 
-static inline unsigned short __swap_cgroup_clear(struct swap_cluster_info *ci,
-						 unsigned int ci_off,
-						 unsigned long nr)
+/*
+ * Drop the record of @nr consecutive slots, which must all belong to the
+ * same objcg, and return that objcg with a reference held for the caller.
+ * The caller must hold the cluster lock.
+ */
+static inline struct obj_cgroup *__swap_cgroup_clear(struct swap_cluster_info *ci,
+						     unsigned int ci_off,
+						     unsigned long nr)
 {
-	unsigned short old = __swap_cgroup_get(ci, ci_off);
+	unsigned int end = ci_off + nr;
+	struct obj_cgroup *objcg;
 
-	if (!old)
-		return 0;
-	do {
-		VM_WARN_ON_ONCE(ci->memcg_table->id[ci_off] != old);
-		ci->memcg_table->id[ci_off++] = 0;
-	} while (--nr);
+	lockdep_assert_held(&ci->lock);
+	VM_WARN_ON_ONCE(end > SWAPFILE_CLUSTER);
+	objcg = __swap_cgroup_get(ci, ci_off);
+	if (!objcg)
+		return NULL;
+	obj_cgroup_get(objcg);
+	for (; ci_off < end; ci_off++) {
+		VM_WARN_ON_ONCE(__swap_cgroup_get(ci, ci_off) != objcg);
+		objcg_maps_clear(&ci->objcg_maps, ci_off, SWAPFILE_CLUSTER);
+	}
 
-	return old;
+	return objcg;
 }
 #else
-static inline void __swap_cgroup_set(struct swap_cluster_info *ci,
-		unsigned int ci_off, unsigned long nr, unsigned short id)
-{
-}
-
-static inline unsigned short __swap_cgroup_get(struct swap_cluster_info *ci,
-					       unsigned int ci_off)
+static inline int __swap_cgroup_set(struct swap_cluster_info *ci,
+		unsigned int ci_off, unsigned long nr, struct obj_cgroup *objcg)
 {
 	return 0;
 }
 
-static inline unsigned short __swap_cgroup_clear(struct swap_cluster_info *ci,
-						 unsigned int ci_off,
-						 unsigned long nr)
+static inline struct obj_cgroup *__swap_cgroup_get(struct swap_cluster_info *ci,
+						   unsigned int ci_off)
 {
-	return 0;
+	return NULL;
+}
+
+static inline struct obj_cgroup *__swap_cgroup_clear(struct swap_cluster_info *ci,
+						     unsigned int ci_off,
+						     unsigned long nr)
+{
+	return NULL;
 }
 #endif
 
