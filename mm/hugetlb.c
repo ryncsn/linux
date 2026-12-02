@@ -5917,7 +5917,7 @@ int hugetlb_add_to_page_cache(struct folio *folio, struct address_space *mapping
 
 	idx <<= huge_page_order(h);
 	__folio_set_locked(folio);
-	err = __filemap_add_folio(mapping, folio, idx, GFP_KERNEL, NULL);
+	err = __filemap_add_folio(mapping, folio, idx, GFP_KERNEL, NULL, NULL);
 
 	if (unlikely(err)) {
 		__folio_clear_locked(folio);

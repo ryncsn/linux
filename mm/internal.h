@@ -29,13 +29,15 @@ int __copy_remote_mm_str(struct mm_struct *mm, unsigned long addr,
 		void *buf, int len, unsigned int gup_flags);
 
 /* mm/workingset.c */
-bool workingset_test_recent(void *shadow, bool file, bool *workingset,
-			    bool flush);
+bool workingset_test_recent(void *shadow, struct obj_cgroup *objcg,
+			    struct pglist_data *pgdat, bool file,
+			    bool *workingset, bool flush);
 void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages);
 void *workingset_eviction(struct folio *folio,
 			  struct mem_cgroup *target_memcg,
 			  struct obj_cgroup **objcgp);
-void workingset_refault(struct folio *folio, void *shadow);
+void workingset_refault(struct folio *folio, void *shadow,
+			struct obj_cgroup *objcg);
 void workingset_activation(struct folio *folio);
 
 /* mm/folio.c */

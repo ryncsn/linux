@@ -854,9 +854,11 @@ void replace_page_cache_folio(struct folio *old, struct folio *new)
 EXPORT_SYMBOL_GPL(replace_page_cache_folio);
 
 noinline int __filemap_add_folio(struct address_space *mapping,
-		struct folio *folio, pgoff_t index, gfp_t gfp, void **shadowp)
+		struct folio *folio, pgoff_t index, gfp_t gfp, void **shadowp,
+		struct obj_cgroup **objcgp)
 {
 	XA_STATE_ORDER(xas, &mapping->i_pages, index, folio_order(folio));
+	struct obj_cgroup *objcg = NULL;
 	bool huge;
 	long nr;
 	unsigned int forder = folio_order(folio);
@@ -875,10 +877,13 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 	folio_ref_add(folio, nr);
 	folio->mapping = mapping;
 	folio->index = xas.xa_index;
+	if (objcgp)
+		*objcgp = NULL;
 
 	for (;;) {
 		int order = -1;
 		void *entry, *old = NULL;
+		struct obj_cgroup *shadow_objcg = NULL;
 
 		xas_lock_irq(&xas);
 		xas_for_each_conflict(&xas, entry) {
@@ -893,6 +898,8 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 			 */
 			if (order == -1)
 				order = xas_get_order(&xas);
+			if (objcgp)
+				shadow_objcg = xas_get_objcg(&xas);
 		}
 
 		if (old) {
@@ -918,6 +925,19 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 			}
 			if (shadowp)
 				*shadowp = old;
+		}
+
+		/*
+		 * xas_store() clears the shadow's objcg_map bit, which may drop
+		 * the cgroup's last reference.  Pin it first.  The pointer is
+		 * borrowed from a map that cannot be freed while the i_pages
+		 * lock is held.
+		 */
+		if (objcgp) {
+			obj_cgroup_put(objcg);
+			objcg = shadow_objcg;
+			if (objcg)
+				obj_cgroup_get(objcg);
 		}
 
 		xas_store(&xas, folio);
@@ -949,9 +969,14 @@ unlock:
 			lruvec_stat_mod_folio(folio, NR_FILE_THPS, nr);
 	}
 
+	if (objcgp) {
+		*objcgp = objcg;
+		objcg = NULL;
+	}
 	trace_mm_filemap_add_to_page_cache(folio);
 	return 0;
 error:
+	obj_cgroup_put(objcg);
 	folio->mapping = NULL;
 	/* Leave folio->index set: truncation relies upon it */
 	folio_put_refs(folio, nr);
@@ -962,6 +987,7 @@ ALLOW_ERROR_INJECTION(__filemap_add_folio, ERRNO);
 int filemap_add_folio(struct address_space *mapping, struct folio *folio,
 				pgoff_t index, gfp_t gfp)
 {
+	struct obj_cgroup *objcg = NULL;
 	void *shadow = NULL;
 	int ret;
 	struct mem_cgroup *tmp;
@@ -976,7 +1002,7 @@ int filemap_add_folio(struct address_space *mapping, struct folio *folio,
 		return ret;
 
 	__folio_set_locked(folio);
-	ret = __filemap_add_folio(mapping, folio, index, gfp, &shadow);
+	ret = __filemap_add_folio(mapping, folio, index, gfp, &shadow, &objcg);
 	if (unlikely(ret)) {
 		mem_cgroup_uncharge(folio);
 		__folio_clear_locked(folio);
@@ -991,13 +1017,14 @@ int filemap_add_folio(struct address_space *mapping, struct folio *folio,
 		 */
 		WARN_ON_ONCE(folio_test_active(folio));
 		if (!(gfp & __GFP_WRITE) && shadow)
-			workingset_refault(folio, shadow);
+			workingset_refault(folio, shadow, objcg);
 		folio_add_lru(folio);
 		if (kernel_file)
 			mod_node_page_state(folio_pgdat(folio),
 					    NR_KERNEL_FILE_PAGES,
 					    folio_nr_pages(folio));
 	}
+	obj_cgroup_put(objcg);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(filemap_add_folio);
@@ -4736,6 +4763,7 @@ static void filemap_cachestat(struct address_space *mapping,
 		if (xa_is_value(folio)) {
 			/* page is evicted */
 			void *shadow = (void *)folio;
+			struct obj_cgroup *objcg = xas_get_objcg(&xas);
 			bool workingset; /* not used */
 
 			cs->nr_evicted += nr_pages;
@@ -4759,12 +4787,14 @@ static void filemap_cachestat(struct address_space *mapping,
 				 * invalidation, so there might not be
 				 * a shadow in the swapcache (yet).
 				 */
-				shadow = swap_cache_get_shadow(swp, NULL);
+				shadow = swap_cache_get_shadow(swp, &objcg);
 				if (!shadow)
 					goto resched;
 			}
 #endif
-			if (workingset_test_recent(shadow, true, &workingset, false))
+			if (workingset_test_recent(shadow, objcg,
+						   NODE_DATA(numa_node_id()),
+						   true, &workingset, false))
 				cs->nr_recently_evicted += nr_pages;
 
 			goto resched;

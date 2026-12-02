@@ -556,7 +556,7 @@ static struct folio *__swap_cache_alloc(struct swap_cluster_info *ci,
 	/* memsw uncharges swap when folio is added to swap cache */
 	memcg1_swapin(folio);
 	if (shadow)
-		workingset_refault(folio, shadow);
+		workingset_refault(folio, shadow, shadow_objcg);
 	obj_cgroup_put(objcg);
 	obj_cgroup_put(shadow_objcg);
 

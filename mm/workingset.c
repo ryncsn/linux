@@ -182,52 +182,35 @@
  */
 
 #define WORKINGSET_SHIFT 1
+/* Only the xa_value marker and the workingset bit precede the timestamp. */
 #define EVICTION_SHIFT	((BITS_PER_LONG - BITS_PER_XA_VALUE) +	\
-			 WORKINGSET_SHIFT + NODES_SHIFT + \
-			 MEM_CGROUP_ID_SHIFT)
+			 WORKINGSET_SHIFT)
 #define EVICTION_SHIFT_ANON	(EVICTION_SHIFT + SWAP_COUNT_SHIFT)
 #define EVICTION_MASK	(~0UL >> EVICTION_SHIFT)
 #define EVICTION_MASK_ANON	(~0UL >> EVICTION_SHIFT_ANON)
 
 /*
- * Eviction timestamps need to be able to cover the full range of
- * actionable refaults. However, bits are tight in the xarray
- * entry, and after storing the identifier for the lruvec there might
- * not be enough left to represent every single actionable refault. In
- * that case, we have to sacrifice granularity for distance, and group
- * evictions into coarser buckets by shaving off lower timestamp bits.
+ * With the lruvec identifier living in the shadow's container (an xa_node
+ * or a swap cluster) as an objcg_map, almost the whole value entry is
+ * available for the timestamp.  Even the anon shadow, which leaves room for
+ * the swap table flags, has far more bits than any machine's actionable
+ * refault distance, so no timestamp bucketing is needed.
  */
-static unsigned int bucket_order[ANON_AND_FILE] __read_mostly;
-
-static void *pack_shadow(int memcgid, pg_data_t *pgdat, unsigned long eviction,
-			 bool workingset, bool file)
+static void *pack_shadow(unsigned long eviction, bool workingset, bool file)
 {
 	eviction &= file ? EVICTION_MASK : EVICTION_MASK_ANON;
-	eviction = (eviction << MEM_CGROUP_ID_SHIFT) | memcgid;
-	eviction = (eviction << NODES_SHIFT) | pgdat->node_id;
 	eviction = (eviction << WORKINGSET_SHIFT) | workingset;
 
 	return xa_mk_value(eviction);
 }
 
-static void unpack_shadow(void *shadow, int *memcgidp, pg_data_t **pgdat,
-			  unsigned long *evictionp, bool *workingsetp)
+static void unpack_shadow(void *shadow, unsigned long *evictionp,
+			  bool *workingsetp)
 {
 	unsigned long entry = xa_to_value(shadow);
-	int memcgid, nid;
-	bool workingset;
 
-	workingset = entry & ((1UL << WORKINGSET_SHIFT) - 1);
-	entry >>= WORKINGSET_SHIFT;
-	nid = entry & ((1UL << NODES_SHIFT) - 1);
-	entry >>= NODES_SHIFT;
-	memcgid = entry & ((1UL << MEM_CGROUP_ID_SHIFT) - 1);
-	entry >>= MEM_CGROUP_ID_SHIFT;
-
-	*memcgidp = memcgid;
-	*pgdat = NODE_DATA(nid);
-	*evictionp = entry;
-	*workingsetp = workingset;
+	*workingsetp = entry & ((1UL << WORKINGSET_SHIFT) - 1);
+	*evictionp = entry >> WORKINGSET_SHIFT;
 }
 
 #ifdef CONFIG_LRU_GEN
@@ -244,9 +227,12 @@ static void *lru_gen_eviction(struct folio *folio)
 	int refs = folio_lru_refs(folio);
 	bool workingset = folio_test_workingset(folio);
 	int tier = lru_tier_from_refs(refs, workingset);
+	struct obj_cgroup *objcg = folio_objcg(folio);
+	struct pglist_data *pgdat;
 	struct mem_cgroup *memcg;
-	struct pglist_data *pgdat = folio_pgdat(folio);
-	unsigned short memcg_id;
+
+	pgdat = objcg ? NODE_DATA(obj_cgroup_nid(objcg)) :
+			folio_pgdat(folio);
 
 	BUILD_BUG_ON(LRU_GEN_WIDTH + LRU_REFS_WIDTH >
 		     BITS_PER_LONG - max(EVICTION_SHIFT, EVICTION_SHIFT_ANON));
@@ -260,28 +246,32 @@ static void *lru_gen_eviction(struct folio *folio)
 
 	hist = lru_hist_from_seq(min_seq);
 	atomic_long_add(delta, &lrugen->evicted[hist][type][tier]);
-	memcg_id = mem_cgroup_private_id(memcg);
 	rcu_read_unlock();
 
-	return pack_shadow(memcg_id, pgdat, token, workingset, type);
+	return pack_shadow(token, workingset, type);
 }
 
 /*
  * Tests if the shadow entry is for a folio that was recently evicted.
  * Fills in @lruvec, @token, @workingset with the values unpacked from shadow.
  */
-static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
+static bool lru_gen_test_recent(void *shadow, struct obj_cgroup *objcg,
+				struct pglist_data *pgdat, struct lruvec **lruvec,
 				unsigned long *token, bool *workingset, bool file)
 {
-	int memcg_id;
 	unsigned long max_seq;
-	struct mem_cgroup *memcg;
-	struct pglist_data *pgdat;
+	struct mem_cgroup *memcg = NULL;
 
-	unpack_shadow(shadow, &memcg_id, &pgdat, token, workingset);
+	unpack_shadow(shadow, token, workingset);
 
-	memcg = mem_cgroup_from_private_id(memcg_id);
+	if (objcg) {
+		memcg = obj_cgroup_memcg(objcg);
+		pgdat = NODE_DATA(obj_cgroup_nid(objcg));
+	}
 	*lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	/* No owner recorded on a memcg-enabled kernel: no usable clock. */
+	if (!objcg && !mem_cgroup_disabled())
+		return false;
 
 	max_seq = READ_ONCE((*lruvec)->lrugen.max_seq);
 	max_seq &= (file ? EVICTION_MASK : EVICTION_MASK_ANON) >> LRU_REFS_WIDTH;
@@ -289,7 +279,8 @@ static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
 	return abs_diff(max_seq, *token >> LRU_REFS_WIDTH) < MAX_NR_GENS;
 }
 
-static void lru_gen_refault(struct folio *folio, void *shadow)
+static void lru_gen_refault(struct folio *folio, void *shadow,
+			    struct obj_cgroup *objcg)
 {
 	bool recent;
 	int hist, tier, refs;
@@ -302,7 +293,8 @@ static void lru_gen_refault(struct folio *folio, void *shadow)
 
 	rcu_read_lock();
 
-	recent = lru_gen_test_recent(shadow, &lruvec, &token, &workingset, type);
+	recent = lru_gen_test_recent(shadow, objcg, folio_pgdat(folio),
+				     &lruvec, &token, &workingset, type);
 	if (lruvec != folio_lruvec(folio))
 		goto unlock;
 
@@ -341,13 +333,15 @@ static void *lru_gen_eviction(struct folio *folio)
 	return NULL;
 }
 
-static bool lru_gen_test_recent(void *shadow, struct lruvec **lruvec,
+static bool lru_gen_test_recent(void *shadow, struct obj_cgroup *objcg,
+				struct pglist_data *pgdat, struct lruvec **lruvec,
 				unsigned long *token, bool *workingset, bool file)
 {
 	return false;
 }
 
-static void lru_gen_refault(struct folio *folio, void *shadow)
+static void lru_gen_refault(struct folio *folio, void *shadow,
+			    struct obj_cgroup *objcg)
 {
 }
 
@@ -438,7 +432,6 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg,
 	int file = folio_is_file_lru(folio);
 	unsigned long eviction;
 	struct lruvec *lruvec;
-	int memcgid;
 
 	/* Folio is fully exclusive and pins folio's memory cgroup pointer */
 	VM_BUG_ON_FOLIO(folio_test_lru(folio), folio);
@@ -460,13 +453,9 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg,
 	 */
 	lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
 	*objcgp = lruvec_objcg(lruvec, pgdat->node_id);
-	/* XXX: target_memcg can be NULL, go through lruvec */
-	memcgid = mem_cgroup_private_id(lruvec_memcg(lruvec));
 	eviction = atomic_long_read(&lruvec->nonresident_age);
-	eviction >>= bucket_order[file];
 	workingset_age_nonresident(lruvec, folio_nr_pages(folio));
-	return pack_shadow(memcgid, pgdat, eviction,
-			   folio_test_workingset(folio), file);
+	return pack_shadow(eviction, folio_test_workingset(folio), file);
 }
 
 /**
@@ -474,6 +463,8 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg,
  * recently evicted. Also fills in @workingset with the value unpacked from
  * shadow.
  * @shadow: the shadow entry to be tested.
+ * @objcg: the cgroup recorded by the shadow's container, or NULL.
+ * @pgdat: fallback node when @objcg is NULL (memcg is disabled).
  * @file: whether the corresponding folio is from the file lru.
  * @workingset: where the workingset value unpacked from shadow should
  * be stored.
@@ -481,54 +472,53 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg,
  *
  * Return: true if the shadow is for a recently evicted folio; false otherwise.
  */
-bool workingset_test_recent(void *shadow, bool file, bool *workingset,
-				bool flush)
+bool workingset_test_recent(void *shadow, struct obj_cgroup *objcg,
+			    struct pglist_data *pgdat, bool file,
+			    bool *workingset, bool flush)
 {
-	struct mem_cgroup *eviction_memcg;
+	struct mem_cgroup *eviction_memcg = NULL;
 	struct lruvec *eviction_lruvec;
 	unsigned long refault_distance;
 	unsigned long workingset_size;
 	unsigned long refault;
-	int memcgid;
-	struct pglist_data *pgdat;
 	unsigned long eviction;
 
 	if (lru_gen_enabled()) {
 		bool recent;
 
 		rcu_read_lock();
-		recent = lru_gen_test_recent(shadow, &eviction_lruvec, &eviction,
+		recent = lru_gen_test_recent(shadow, objcg, pgdat,
+					     &eviction_lruvec, &eviction,
 					     workingset, file);
 		rcu_read_unlock();
 		return recent;
 	}
 
 	rcu_read_lock();
-	unpack_shadow(shadow, &memcgid, &pgdat, &eviction, workingset);
-	eviction <<= bucket_order[file];
+	unpack_shadow(shadow, &eviction, workingset);
 
 	/*
-	 * Look up the memcg associated with the stored ID. It might
-	 * have been deleted since the folio's eviction.
+	 * A pinned per-node objcg identifies both the memcg and the node whose
+	 * nonresident_age produced this timestamp; no ID is packed into the
+	 * shadow, and a recycled ID can no longer be mistaken for a live cgroup.
 	 *
-	 * Note that in rare events the ID could have been recycled
-	 * for a new cgroup that refaults a shared folio. This is
-	 * impossible to tell from the available data. However, this
-	 * should be a rare and limited disturbance, and activations
-	 * are always speculative anyway. Ultimately, it's the aging
-	 * algorithm's job to shake out the minimum access frequency
-	 * for the active cache.
-	 *
-	 * XXX: On !CONFIG_MEMCG, this will always return NULL; it
-	 * would be better if the root_mem_cgroup existed in all
-	 * configurations instead.
+	 * A NULL @objcg means memcg is disabled, where the caller's node and the
+	 * root lruvec are still usable. It can also mean the container failed to
+	 * record the owner; then the shadow is not attributable and must be
+	 * treated as not recent.
 	 */
-	eviction_memcg = mem_cgroup_from_private_id(memcgid);
-	if (eviction_memcg && !mem_cgroup_tryget(eviction_memcg))
-		eviction_memcg = NULL;
+	if (objcg) {
+		eviction_memcg = obj_cgroup_memcg(objcg);
+		pgdat = NODE_DATA(obj_cgroup_nid(objcg));
+		if (eviction_memcg && !mem_cgroup_tryget(eviction_memcg))
+			eviction_memcg = NULL;
+	} else if (!mem_cgroup_disabled()) {
+		rcu_read_unlock();
+		return false;
+	}
 	rcu_read_unlock();
 
-	if (!mem_cgroup_disabled() && !eviction_memcg)
+	if (objcg && !eviction_memcg)
 		return false;
 	/*
 	 * Flush stats (and potentially sleep) outside the RCU read section.
@@ -594,12 +584,14 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
  * workingset_refault - Evaluate the refault of a previously evicted folio.
  * @folio: The freshly allocated replacement folio.
  * @shadow: Shadow entry of the evicted folio.
+ * @objcg: The cgroup recorded alongside @shadow by its container.
  *
  * Calculates and evaluates the refault distance of the previously
  * evicted folio in the context of the node and the memcg whose memory
  * pressure caused the eviction.
  */
-void workingset_refault(struct folio *folio, void *shadow)
+void workingset_refault(struct folio *folio, void *shadow,
+			struct obj_cgroup *objcg)
 {
 	bool file = folio_is_file_lru(folio);
 	struct mem_cgroup *memcg;
@@ -610,7 +602,7 @@ void workingset_refault(struct folio *folio, void *shadow)
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 
 	if (lru_gen_enabled()) {
-		lru_gen_refault(folio, shadow);
+		lru_gen_refault(folio, shadow, objcg);
 		return;
 	}
 
@@ -628,7 +620,8 @@ void workingset_refault(struct folio *folio, void *shadow)
 	lruvec = mem_cgroup_lruvec(memcg, folio_pgdat(folio));
 	mod_lruvec_state(lruvec, WORKINGSET_REFAULT_BASE + file, nr);
 
-	if (!workingset_test_recent(shadow, file, &workingset, true))
+	if (!workingset_test_recent(shadow, objcg, folio_pgdat(folio),
+				    file, &workingset, true))
 		goto out;
 
 	folio_set_active(folio);
@@ -854,29 +847,13 @@ static struct lock_class_key shadow_nodes_key;
 
 static int __init workingset_init(void)
 {
-	unsigned int timestamp_bits, timestamp_bits_anon;
 	struct shrinker *workingset_shadow_shrinker;
-	unsigned int max_order;
 	int ret = -ENOMEM;
 
 	BUILD_BUG_ON(BITS_PER_LONG < EVICTION_SHIFT);
-	/*
-	 * Calculate the eviction bucket size to cover the longest
-	 * actionable refault distance, which is currently half of
-	 * memory (totalram_pages/2). However, memory hotplug may add
-	 * some more pages at runtime, so keep working with up to
-	 * double the initial memory by using totalram_pages as-is.
-	 */
-	timestamp_bits = BITS_PER_LONG - EVICTION_SHIFT;
-	timestamp_bits_anon = BITS_PER_LONG - EVICTION_SHIFT_ANON;
-	max_order = fls_long(totalram_pages() - 1);
-	if (max_order > (BITS_PER_LONG - EVICTION_SHIFT))
-		bucket_order[WORKINGSET_FILE] = max_order - timestamp_bits;
-	if (max_order > timestamp_bits_anon)
-		bucket_order[WORKINGSET_ANON] = max_order - timestamp_bits_anon;
-	pr_info("workingset: timestamp_bits=%d (anon: %d) max_order=%d bucket_order=%u (anon: %d)\n",
-		timestamp_bits, timestamp_bits_anon, max_order,
-		bucket_order[WORKINGSET_FILE], bucket_order[WORKINGSET_ANON]);
+	pr_info("workingset: timestamp_bits=%d (anon: %d)\n",
+		BITS_PER_LONG - EVICTION_SHIFT,
+		BITS_PER_LONG - EVICTION_SHIFT_ANON);
 
 	workingset_shadow_shrinker = shrinker_alloc(SHRINKER_NUMA_AWARE |
 						    SHRINKER_MEMCG_AWARE,
