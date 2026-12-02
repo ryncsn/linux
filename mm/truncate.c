@@ -690,7 +690,7 @@ int folio_unmap_invalidate(struct address_space *mapping, struct folio *folio,
 		goto failed;
 
 	BUG_ON(folio_has_private(folio));
-	__filemap_remove_folio(folio, NULL);
+	__filemap_remove_folio(folio, NULL, NULL);
 	xa_unlock_irq(&mapping->i_pages);
 	if (mapping_shrinkable(mapping))
 		inode_lru_list_add(mapping->host);

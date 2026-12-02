@@ -381,15 +381,58 @@ void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages)
 	} while ((lruvec = parent_lruvec(lruvec)));
 }
 
+#ifdef CONFIG_MEMCG
+/*
+ * Take a reference on @objcg for a container to record, unless it is already
+ * being released.  A dying objcg is simply not recorded: the shadow only
+ * loses its refault hint.
+ */
+static struct obj_cgroup *pin_objcg(struct obj_cgroup *objcg)
+{
+	return objcg && obj_cgroup_tryget(objcg) ? objcg : NULL;
+}
+
+/*
+ * The objcg of @lruvec on node @nid, with a reference held.
+ */
+static struct obj_cgroup *lruvec_objcg(struct lruvec *lruvec, int nid)
+{
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	struct obj_cgroup *objcg;
+
+	if (!memcg)
+		return NULL;
+
+	rcu_read_lock();
+	objcg = pin_objcg(rcu_dereference(memcg->nodeinfo[nid]->objcg));
+	rcu_read_unlock();
+
+	return objcg;
+}
+#else
+static struct obj_cgroup *pin_objcg(struct obj_cgroup *objcg)
+{
+	return NULL;
+}
+
+static struct obj_cgroup *lruvec_objcg(struct lruvec *lruvec, int nid)
+{
+	return NULL;
+}
+#endif
+
 /**
  * workingset_eviction - note the eviction of a folio from memory
  * @target_memcg: the cgroup that is causing the reclaim
  * @folio: the folio being evicted
+ * @objcgp: the objcg of the lruvec the timestamp was taken from, with a
+ *	    reference held, for the container that is about to record it
  *
  * Return: a shadow entry to be stored in @folio->mapping->i_pages in place
  * of the evicted @folio so that a later refault can be detected.
  */
-void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
+void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg,
+			  struct obj_cgroup **objcgp)
 {
 	struct pglist_data *pgdat = folio_pgdat(folio);
 	int file = folio_is_file_lru(folio);
@@ -402,10 +445,21 @@ void *workingset_eviction(struct folio *folio, struct mem_cgroup *target_memcg)
 	VM_BUG_ON_FOLIO(folio_ref_count(folio), folio);
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 
-	if (lru_gen_enabled())
+	if (lru_gen_enabled()) {
+		/* MGLRU keeps a generation token of the folio's own lruvec. */
+		*objcgp = pin_objcg(folio_objcg(folio));
 		return lru_gen_eviction(folio);
+	}
 
+	/*
+	 * The clock is the one of the cgroup that causes the reclaim, not the one
+	 * the folio is charged to: a cgroup reclaiming its children evicts against
+	 * its own LRU order, and a later refault is judged against that same
+	 * order.  Pin the objcg of that lruvec so the container can record it.  An
+	 * objcg is per (memcg, node), so it names the lruvec on its own.
+	 */
 	lruvec = mem_cgroup_lruvec(target_memcg, pgdat);
+	*objcgp = lruvec_objcg(lruvec, pgdat->node_id);
 	/* XXX: target_memcg can be NULL, go through lruvec */
 	memcgid = mem_cgroup_private_id(lruvec_memcg(lruvec));
 	eviction = atomic_long_read(&lruvec->nonresident_age);

@@ -33,7 +33,8 @@ bool workingset_test_recent(void *shadow, bool file, bool *workingset,
 			    bool flush);
 void workingset_age_nonresident(struct lruvec *lruvec, unsigned long nr_pages);
 void *workingset_eviction(struct folio *folio,
-			  struct mem_cgroup *target_memcg);
+			  struct mem_cgroup *target_memcg,
+			  struct obj_cgroup **objcgp);
 void workingset_refault(struct folio *folio, void *shadow);
 void workingset_activation(struct folio *folio);
 

@@ -1098,6 +1098,11 @@ static inline struct mem_cgroup *folio_memcg(const struct folio *folio)
 	return NULL;
 }
 
+static inline struct obj_cgroup *folio_objcg(const struct folio *folio)
+{
+	return NULL;
+}
+
 static inline bool folio_memcg_charged(const struct folio *folio)
 {
 	return false;

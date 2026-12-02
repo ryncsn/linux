@@ -127,7 +127,8 @@
  */
 
 static void page_cache_delete(struct address_space *mapping,
-				   struct folio *folio, void *shadow)
+				   struct folio *folio, void *shadow,
+				   struct obj_cgroup *shadow_objcg)
 {
 	XA_STATE(xas, &mapping->i_pages, folio->index);
 	long nr = 1;
@@ -139,6 +140,11 @@ static void page_cache_delete(struct address_space *mapping,
 
 	VM_BUG_ON_FOLIO(!folio_test_locked(folio), folio);
 
+	/*
+	 * Remember the cgroup that produced the shadow's timestamp in the node,
+	 * keyed by the slot, instead of packing it into the shadow value.
+	 */
+	xas_set_objcg(&xas, shadow_objcg);
 	xas_store(&xas, shadow);
 	/* If xas_store() didn't clear marks, do it now */
 	if (shadow)
@@ -220,13 +226,14 @@ static void filemap_unaccount_folio(struct address_space *mapping,
  * sure the page is locked and that nobody else uses it - or that usage
  * is safe.  The caller must hold the i_pages lock.
  */
-void __filemap_remove_folio(struct folio *folio, void *shadow)
+void __filemap_remove_folio(struct folio *folio, void *shadow,
+			    struct obj_cgroup *shadow_objcg)
 {
 	struct address_space *mapping = folio->mapping;
 
 	trace_mm_filemap_delete_from_page_cache(folio);
 	filemap_unaccount_folio(mapping, folio);
-	page_cache_delete(mapping, folio, shadow);
+	page_cache_delete(mapping, folio, shadow, shadow_objcg);
 }
 
 /**
@@ -245,7 +252,7 @@ void filemap_remove_folio(struct folio *folio)
 	BUG_ON(!folio_test_locked(folio));
 	spin_lock(&mapping->host->i_lock);
 	xa_lock_irq(&mapping->i_pages);
-	__filemap_remove_folio(folio, NULL);
+	__filemap_remove_folio(folio, NULL, NULL);
 	xa_unlock_irq(&mapping->i_pages);
 	if (mapping_shrinkable(mapping))
 		inode_lru_list_add(mapping->host);

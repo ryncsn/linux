@@ -4338,7 +4338,7 @@ static int __folio_freeze_split_file(struct folio *folio,
 		else if (folio_test_clear_dirty(new_folio))
 			folio_account_cleaned(
 				new_folio, inode_to_wb(mapping->host));
-		__filemap_remove_folio(new_folio, NULL);
+		__filemap_remove_folio(new_folio, NULL, NULL);
 		folio_put_refs(new_folio, nr_pages);
 	}
 
