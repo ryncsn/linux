@@ -74,9 +74,9 @@ static int lru_shrinker_id(struct list_lru *lru)
 static inline struct list_lru_one *
 list_lru_from_memcg(struct list_lru *lru, int nid, struct mem_cgroup *memcg)
 {
-	int idx = memcg_kmem_id(memcg);
+	u64 idx = memcg_kmem_id(memcg);
 
-	if (list_lru_memcg_aware(lru) && idx >= 0) {
+	if (list_lru_memcg_aware(lru) && idx) {
 		struct list_lru_memcg *mlru = xa_load(&lru->xa, idx);
 
 		/* Lists at a reused index belong to another memcg. */
@@ -429,13 +429,19 @@ unsigned long list_lru_walk_node(struct list_lru *lru, int nid,
 		unsigned long index;
 
 		xa_for_each(&lru->xa, index, mlru) {
+			/*
+			 * The index is the public cgroup ID.  The lookup already
+			 * returns a referenced css, but an offline cgroup resolves
+			 * to its parent, whose lists are not the ones indexed here.
+			 */
 			rcu_read_lock();
-			memcg = mem_cgroup_from_private_id(index);
-			if (!memcg || !mem_cgroup_tryget(memcg)) {
-				rcu_read_unlock();
+			memcg = mem_cgroup_get_from_id(index);
+			rcu_read_unlock();
+			if (!memcg || mem_cgroup_id(memcg) != index) {
+				if (memcg)
+					mem_cgroup_put(memcg);
 				continue;
 			}
-			rcu_read_unlock();
 			isolated += __list_lru_walk_one(lru, nid, memcg,
 							isolate, cb_arg,
 							nr_to_walk, false);
@@ -570,9 +576,9 @@ static inline bool memcg_list_lru_allocated(struct mem_cgroup *memcg,
 {
 	struct list_lru_memcg *mlru;
 	bool allocated;
-	int idx = memcg->kmemcg_id;
+	u64 idx = memcg->kmemcg_id;
 
-	if (idx < 0)
+	if (!idx)
 		return true;
 
 	rcu_read_lock();

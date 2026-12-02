@@ -65,8 +65,6 @@ struct mem_cgroup_reclaim_cookie {
 
 #ifdef CONFIG_MEMCG
 
-#define MEM_CGROUP_ID_SHIFT	16
-
 struct memcg_vmstats_percpu;
 struct memcg1_events_percpu;
 struct memcg_vmstats;
@@ -187,7 +185,6 @@ struct obj_cgroup {
 	struct percpu_ref refcnt;
 	struct mem_cgroup *memcg;
 	atomic_t nr_charged_bytes;
-	refcount_t private_id_ref;
 	union {
 		struct list_head list; /* protected by objcg_lock */
 		struct rcu_head rcu;
@@ -338,13 +335,8 @@ struct mem_cgroup {
 	unsigned long zswap_max;
 #endif
 
-	/* The objcg holding private memcg ID. */
-	struct obj_cgroup *private_id_objcg;
-
-	/* Private memcg ID. Used to ID objects that outlive the cgroup */
-	int private_id;
-
-	int kmemcg_id;
+	/* list_lru keys its per-memcg entries on the public cgroup ID. */
+	u64 kmemcg_id;
 
 	/*
 	 * Should the OOM killer kill all belonging tasks, had it kill one?
@@ -860,15 +852,6 @@ void mem_cgroup_iter_break(struct mem_cgroup *, struct mem_cgroup *);
 void mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
 			   int (*)(struct task_struct *, void *), void *arg);
 
-static inline unsigned short mem_cgroup_private_id(const struct mem_cgroup *memcg)
-{
-	if (mem_cgroup_disabled())
-		return 0;
-
-	return memcg->private_id;
-}
-struct mem_cgroup *mem_cgroup_from_private_id(unsigned short id);
-
 static inline u64 mem_cgroup_id(const struct mem_cgroup *memcg)
 {
 	return memcg ? cgroup_id(memcg->css.cgroup) : 0;
@@ -1088,8 +1071,6 @@ static inline struct mem_cgroup *obj_cgroup_memcg(const struct obj_cgroup *objcg
 {
 	return NULL;
 }
-
-#define MEM_CGROUP_ID_SHIFT	0
 
 #define root_mem_cgroup		(NULL)
 
@@ -1339,18 +1320,6 @@ static inline void mem_cgroup_iter_break(struct mem_cgroup *root,
 static inline void mem_cgroup_scan_tasks(struct mem_cgroup *memcg,
 		int (*fn)(struct task_struct *, void *), void *arg)
 {
-}
-
-static inline unsigned short mem_cgroup_private_id(const struct mem_cgroup *memcg)
-{
-	return 0;
-}
-
-static inline struct mem_cgroup *mem_cgroup_from_private_id(unsigned short id)
-{
-	WARN_ON_ONCE(id);
-	/* XXX: This should always return root_mem_cgroup */
-	return NULL;
 }
 
 static inline u64 mem_cgroup_id(const struct mem_cgroup *memcg)
@@ -1829,9 +1798,9 @@ static inline void memcg_kmem_uncharge_page(struct page *page, int order)
  * A helper for accessing memcg's kmem_id, used for getting
  * corresponding LRU lists.
  */
-static inline int memcg_kmem_id(const struct mem_cgroup *memcg)
+static inline u64 memcg_kmem_id(const struct mem_cgroup *memcg)
 {
-	return memcg ? memcg->kmemcg_id : -1;
+	return memcg ? memcg->kmemcg_id : 0;
 }
 
 struct mem_cgroup *mem_cgroup_from_virt(void *p);
@@ -1901,9 +1870,9 @@ static inline bool memcg_kmem_online(void)
 	return false;
 }
 
-static inline int memcg_kmem_id(const struct mem_cgroup *memcg)
+static inline u64 memcg_kmem_id(const struct mem_cgroup *memcg)
 {
-	return -1;
+	return 0;
 }
 
 static inline struct mem_cgroup *mem_cgroup_from_virt(void *p)
