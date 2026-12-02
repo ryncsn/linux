@@ -17,6 +17,7 @@
 #include <linux/kconfig.h>
 #include <linux/limits.h>
 #include <linux/lockdep.h>
+#include <linux/objcg_map.h>
 #include <linux/rcupdate.h>
 #include <linux/sched/mm.h>
 #include <linux/spinlock.h>
@@ -1181,6 +1182,9 @@ struct xa_node {
 		unsigned long	tags[XA_MAX_MARKS][XA_MARK_LONGS];
 		unsigned long	marks[XA_MAX_MARKS][XA_MARK_LONGS];
 	};
+#ifdef CONFIG_MEMCG
+	struct objcg_maps	objcg_maps;	/* Owner of each shadow slot */
+#endif
 };
 
 void xa_dump(const struct xarray *);
@@ -1362,6 +1366,9 @@ struct xa_state {
 	struct xa_node *xa_alloc;
 	xa_update_node_t xa_update;
 	struct list_lru *xa_lru;
+#ifdef CONFIG_MEMCG
+	struct obj_cgroup *xa_objcg;	/* Owner of the next value store */
+#endif
 };
 
 /*
@@ -1483,6 +1490,46 @@ static inline bool xas_is_node(const struct xa_state *xas)
 {
 	return xas_valid(xas) && xas->xa_node;
 }
+
+#ifdef CONFIG_MEMCG
+/**
+ * xas_set_objcg() - Set the cgroup owning the value entries stored next.
+ * @xas: XArray operation state.
+ * @objcg: the owning object cgroup, or %NULL to record no owner.
+ *
+ * xas_store() records @objcg for every slot it fills with a value entry.
+ */
+static inline void xas_set_objcg(struct xa_state *xas,
+				 struct obj_cgroup *objcg)
+{
+	xas->xa_objcg = objcg;
+}
+
+/**
+ * xas_get_objcg() - Get the cgroup owning the slot at the current cursor.
+ * @xas: XArray operation state.
+ *
+ * The caller must hold the array lock or be in an RCU read-side critical
+ * section.  The returned pointer is valid only for as long as that context
+ * lasts; take a reference if it must outlive it.
+ */
+static inline struct obj_cgroup *xas_get_objcg(const struct xa_state *xas)
+{
+	if (!xas_is_node(xas))
+		return NULL;
+	return objcg_maps_get(&xas->xa_node->objcg_maps, xas->xa_offset);
+}
+#else
+static inline void xas_set_objcg(struct xa_state *xas,
+				 struct obj_cgroup *objcg)
+{
+}
+
+static inline struct obj_cgroup *xas_get_objcg(const struct xa_state *xas)
+{
+	return NULL;
+}
+#endif
 
 /* True if the pointer is something other than a node */
 static inline bool xas_not_node(struct xa_node *node)

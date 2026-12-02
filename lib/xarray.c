@@ -256,6 +256,9 @@ EXPORT_SYMBOL_GPL(xas_load);
 static void xa_node_free(struct xa_node *node)
 {
 	XA_NODE_BUG_ON(node, !list_empty(&node->private_list));
+#ifdef CONFIG_MEMCG
+	objcg_maps_destroy(&node->objcg_maps);
+#endif
 	node->array = XA_RCU_FREE;
 	call_rcu(&node->rcu_head, radix_tree_node_rcu_free);
 }
@@ -773,6 +776,34 @@ static void update_node(struct xa_state *xas, struct xa_node *node,
 		xas_delete_node(xas);
 }
 
+/*
+ * Value entries can be shadow entries, whose owning memcg is recorded in
+ * the node's objcg_maps rather than packed into the entry itself.  Keep the
+ * bitmap in step with the slots as xas_store() replaces them.
+ */
+#ifdef CONFIG_MEMCG
+static void xas_update_objcg(struct xa_state *xas, struct xa_node *node,
+			     unsigned int offset, void *old, bool shadow)
+{
+	struct obj_cgroup *objcg = xas->xa_objcg;
+
+	if (!node)
+		return;
+
+	if (xa_is_value(old) || xa_is_sibling(old))
+		objcg_maps_clear(&node->objcg_maps, offset, XA_CHUNK_SIZE);
+	/* Sibling slots of a shadow belong to it just as much as the head. */
+	if (objcg && shadow)
+		objcg_maps_set(&node->objcg_maps, offset, objcg, XA_CHUNK_SIZE,
+			       GFP_NOWAIT | __GFP_NOWARN);
+}
+#else
+static inline void xas_update_objcg(struct xa_state *xas, struct xa_node *node,
+				    unsigned int offset, void *old, bool shadow)
+{
+}
+#endif
+
 /**
  * xas_store() - Store this entry in the XArray.
  * @xas: XArray operation state.
@@ -830,6 +861,7 @@ void *xas_store(struct xa_state *xas, void *entry)
 		 * so the mark clearing will appear to happen before the
 		 * entry is set to NULL.
 		 */
+		xas_update_objcg(xas, node, offset, next, value);
 		rcu_assign_pointer(*slot, entry);
 		if (xa_is_node(next) && (!node || node->shift))
 			xas_free_nodes(xas, xa_to_node(next));
