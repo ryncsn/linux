@@ -432,7 +432,8 @@ static void swap_cluster_free_table(struct swap_cluster_info *ci)
 	struct swap_table *table;
 
 #ifdef CONFIG_MEMCG
-	objcg_maps_destroy(&ci->objcg_maps);
+	objcg_maps_destroy(&ci->owner_maps);
+	objcg_maps_destroy(&ci->shadow_maps);
 #endif
 
 #if !SWAP_TABLE_HAS_ZEROFLAG
@@ -500,7 +501,8 @@ lock:
 	/* The cluster must be empty and not on any list during allocation. */
 	VM_WARN_ON_ONCE(!cluster_is_empty(ci));
 #ifdef CONFIG_MEMCG
-	VM_WARN_ON_ONCE(ci->objcg_maps.head);
+	VM_WARN_ON_ONCE(ci->owner_maps.head);
+	VM_WARN_ON_ONCE(ci->shadow_maps.head);
 #endif
 #if !SWAP_TABLE_HAS_ZEROFLAG
 	VM_WARN_ON_ONCE(ci->zero_bitmap);
@@ -546,6 +548,7 @@ static void swap_cluster_assert_empty(struct swap_cluster_info *ci,
 		else
 			WARN_ON_ONCE(!swp_tb_is_null(swp_tb));
 		WARN_ON_ONCE(__swap_cgroup_get(ci, ci_off));
+		WARN_ON_ONCE(__swap_shadow_get(ci, ci_off));
 	} while (++ci_off < ci_end);
 
 	WARN_ON_ONCE(bad_slots != (swapoff ? ci->count : 0));
@@ -1989,6 +1992,7 @@ void __swap_cluster_free_entries(struct swap_info_struct *si,
 	VM_WARN_ON(ci->count < nr_pages);
 
 	ci->count -= nr_pages;
+	__swap_shadow_clear(ci, ci_start, nr_pages);
 	do {
 		old_tb = __swap_table_get(ci, ci_off);
 		/*

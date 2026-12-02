@@ -59,7 +59,9 @@ struct swap_cluster_info {
 	atomic_long_t __rcu *table;	/* Swap table entries, see mm/swap_table.h */
 	unsigned int *extend_table;	/* For large swap count, protected by ci->lock */
 #ifdef CONFIG_MEMCG
-	struct objcg_maps objcg_maps;	/* Swap table entries' cgroup record */
+	/* Charged owner of each swap slot, and eviction cgroup of each shadow */
+	struct objcg_maps owner_maps;
+	struct objcg_maps shadow_maps;
 #endif
 #if !SWAP_TABLE_HAS_ZEROFLAG
 	unsigned long *zero_bitmap;
@@ -321,7 +323,7 @@ void __swap_cache_add_folio(struct swap_cluster_info *ci,
 			    struct folio *folio, swp_entry_t entry);
 void __swap_cache_del_folio(struct swap_cluster_info *ci,
 			    struct folio *folio, swp_entry_t entry, void *shadow,
-			    bool swapout);
+			    struct obj_cgroup *shadow_objcg, bool swapout);
 void __swap_cache_replace_folio(struct swap_cluster_info *ci,
 				struct folio *old, struct folio *new);
 
@@ -480,7 +482,7 @@ static inline void swap_cache_del_folio(struct folio *folio)
 
 static inline void __swap_cache_del_folio(struct swap_cluster_info *ci,
 		struct folio *folio, swp_entry_t entry, void *shadow,
-		bool swapout)
+		struct obj_cgroup *shadow_objcg, bool swapout)
 {
 }
 

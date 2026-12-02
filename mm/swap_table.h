@@ -40,7 +40,8 @@ struct swap_table {
  *   part might be all 0 if the working shadow info is absent. In such a case,
  *   we still want to keep the shadow format as a placeholder.
  *
- *   The cgroup owning the slot is recorded in the cluster's objcg_maps.
+ *   The slot's charged owner and the shadow's eviction cgroup are recorded
+ *   in the cluster's two objcg_maps chains.
  *
  * - PFN: Swap slot is in use, and cached. Memcg info is recorded on the page
  *   struct.
@@ -332,11 +333,11 @@ static inline int __swap_cgroup_set(struct swap_cluster_info *ci,
 	lockdep_assert_held(&ci->lock);
 	VM_WARN_ON_ONCE(end > SWAPFILE_CLUSTER);
 	for (; ci_off < end; ci_off++) {
-		ret = objcg_maps_set(&ci->objcg_maps, ci_off, objcg,
+		ret = objcg_maps_set(&ci->owner_maps, ci_off, objcg,
 				     SWAPFILE_CLUSTER, GFP_ATOMIC);
 		if (unlikely(ret)) {
 			while (ci_off > start)
-				objcg_maps_clear(&ci->objcg_maps, --ci_off,
+				objcg_maps_clear(&ci->owner_maps, --ci_off,
 						 SWAPFILE_CLUSTER);
 			return ret;
 		}
@@ -352,7 +353,7 @@ static inline struct obj_cgroup *__swap_cgroup_get(struct swap_cluster_info *ci,
 						   unsigned int ci_off)
 {
 	VM_WARN_ON_ONCE(ci_off >= SWAPFILE_CLUSTER);
-	return objcg_maps_get(&ci->objcg_maps, ci_off);
+	return objcg_maps_get(&ci->owner_maps, ci_off);
 }
 
 /*
@@ -375,10 +376,57 @@ static inline struct obj_cgroup *__swap_cgroup_clear(struct swap_cluster_info *c
 	obj_cgroup_get(objcg);
 	for (; ci_off < end; ci_off++) {
 		VM_WARN_ON_ONCE(__swap_cgroup_get(ci, ci_off) != objcg);
-		objcg_maps_clear(&ci->objcg_maps, ci_off, SWAPFILE_CLUSTER);
+		objcg_maps_clear(&ci->owner_maps, ci_off, SWAPFILE_CLUSTER);
 	}
 
 	return objcg;
+}
+
+/*
+ * A shadow's eviction cgroup is not necessarily the cgroup charged for the
+ * swap slot (global reclaim of a folio owned by a child cgroup, for one).
+ * Keep an independent map for it.  Unlike the charge record, this is only
+ * a refault hint: failure to record it costs hotness, not accounting.
+ */
+static inline struct obj_cgroup *__swap_shadow_get(struct swap_cluster_info *ci,
+						    unsigned int ci_off)
+{
+	VM_WARN_ON_ONCE(ci_off >= SWAPFILE_CLUSTER);
+	return objcg_maps_get(&ci->shadow_maps, ci_off);
+}
+
+static inline void __swap_shadow_clear(struct swap_cluster_info *ci,
+				      unsigned int ci_off, unsigned long nr)
+{
+	unsigned int end = ci_off + nr;
+
+	lockdep_assert_held(&ci->lock);
+	VM_WARN_ON_ONCE(end > SWAPFILE_CLUSTER);
+	for (; ci_off < end; ci_off++)
+		objcg_maps_clear(&ci->shadow_maps, ci_off, SWAPFILE_CLUSTER);
+}
+
+static inline int __swap_shadow_set(struct swap_cluster_info *ci,
+				    unsigned int ci_off, unsigned long nr,
+				    struct obj_cgroup *objcg)
+{
+	unsigned int start = ci_off, end = ci_off + nr;
+	int ret;
+
+	lockdep_assert_held(&ci->lock);
+	VM_WARN_ON_ONCE(end > SWAPFILE_CLUSTER);
+	for (; ci_off < end; ci_off++) {
+		if (__swap_shadow_get(ci, ci_off) == objcg)
+			continue;
+		objcg_maps_clear(&ci->shadow_maps, ci_off, SWAPFILE_CLUSTER);
+		ret = objcg_maps_set(&ci->shadow_maps, ci_off, objcg,
+				     SWAPFILE_CLUSTER, GFP_ATOMIC);
+		if (unlikely(ret)) {
+			__swap_shadow_clear(ci, start, nr);
+			return ret;
+		}
+	}
+	return 0;
 }
 #else
 static inline int __swap_cgroup_set(struct swap_cluster_info *ci,
@@ -396,6 +444,24 @@ static inline struct obj_cgroup *__swap_cgroup_get(struct swap_cluster_info *ci,
 static inline struct obj_cgroup *__swap_cgroup_clear(struct swap_cluster_info *ci,
 						     unsigned int ci_off,
 						     unsigned long nr)
+{
+	return NULL;
+}
+
+static inline int __swap_shadow_set(struct swap_cluster_info *ci,
+				    unsigned int ci_off, unsigned long nr,
+				    struct obj_cgroup *objcg)
+{
+	return 0;
+}
+
+static inline void __swap_shadow_clear(struct swap_cluster_info *ci,
+				      unsigned int ci_off, unsigned long nr)
+{
+}
+
+static inline struct obj_cgroup *__swap_shadow_get(struct swap_cluster_info *ci,
+						    unsigned int ci_off)
 {
 	return NULL;
 }
