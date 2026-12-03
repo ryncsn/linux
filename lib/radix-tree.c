@@ -295,8 +295,10 @@ void radix_tree_node_rcu_free(struct rcu_head *head)
 	/*
 	 * Must only free zeroed nodes into the slab.  We can be left with
 	 * non-NULL entries by radix_tree_free_nodes, so clear the entries
-	 * and tags here.
+	 * and tags here.  The objcg owner is only dropped now, after the
+	 * grace period, because lockless readers return it directly.
 	 */
+	xa_node_put_objcg(node);
 	memset(node->slots, 0, sizeof(node->slots));
 	memset(node->tags, 0, sizeof(node->tags));
 	INIT_LIST_HEAD(&node->private_list);

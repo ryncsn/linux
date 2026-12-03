@@ -66,7 +66,7 @@ static struct objcg_map *objcg_maps_find(const struct objcg_maps *maps,
 }
 
 /**
- * objcg_maps_set - record @objcg as the owner of slot @bit
+ * __objcg_maps_set - slow path: a new map or a multi-map chain
  * @maps: the container's records
  * @bit: the slot to record
  * @objcg: the object cgroup owning the slot
@@ -79,8 +79,8 @@ static struct objcg_map *objcg_maps_find(const struct objcg_maps *maps,
  * Return: %0 on success, %-ENOMEM if a new map was needed and could not be
  * obtained.
  */
-int objcg_maps_set(struct objcg_maps *maps, unsigned int bit,
-		   struct obj_cgroup *objcg, unsigned int nbits, gfp_t gfp)
+int __objcg_maps_set(struct objcg_maps *maps, unsigned int bit,
+		     struct obj_cgroup *objcg, unsigned int nbits, gfp_t gfp)
 {
 	struct objcg_map *map = objcg_maps_find(maps, objcg);
 
@@ -101,16 +101,16 @@ int objcg_maps_set(struct objcg_maps *maps, unsigned int bit,
 }
 
 /**
- * objcg_maps_clear - clear the ownership record of slot @bit
+ * __objcg_maps_clear - slow path for a chain of several maps
  * @maps: the container's records
- * @bit: the slot to clear, it may have no record
+ * @bit: the slot to clear, it may have no exception
  * @nbits: the number of slots of the container
  *
  * The caller must hold the container lock.  The map is freed and its objcg
  * reference is dropped once its last slot is cleared.
  */
-void objcg_maps_clear(struct objcg_maps *maps, unsigned int bit,
-		      unsigned int nbits)
+void __objcg_maps_clear(struct objcg_maps *maps, unsigned int bit,
+			unsigned int nbits)
 {
 	struct objcg_map **pprev = &maps->head;
 	struct objcg_map *map = READ_ONCE(*pprev);
@@ -130,6 +130,15 @@ void objcg_maps_clear(struct objcg_maps *maps, unsigned int bit,
 		}
 		return;
 	}
+}
+
+/* Unlink and free the single (now empty) map at the head. */
+void __objcg_maps_clear_last(struct objcg_maps *maps)
+{
+	struct objcg_map *map = READ_ONCE(maps->head);
+
+	rcu_assign_pointer(maps->head, READ_ONCE(map->next));
+	objcg_map_free(map);
 }
 
 /**
@@ -153,16 +162,16 @@ void objcg_maps_destroy(struct objcg_maps *maps)
 }
 
 /**
- * objcg_maps_get - get the object cgroup owning slot @bit
+ * __objcg_maps_get - slow path for a chain of several maps
  * @maps: the container's records
  * @bit: the slot to look up
  *
- * See the declaration for the locking rules.
+ * See objcg_maps_get() for the locking rules; this walks the whole chain.
  *
- * Return: the object cgroup owning @bit, %NULL if the slot has no record.
+ * Return: the object cgroup owning @bit, %NULL if the slot has no exception.
  */
-struct obj_cgroup *objcg_maps_get(const struct objcg_maps *maps,
-				  unsigned int bit)
+struct obj_cgroup *__objcg_maps_get(const struct objcg_maps *maps,
+				     unsigned int bit)
 {
 	struct objcg_map *map;
 

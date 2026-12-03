@@ -1183,7 +1183,10 @@ struct xa_node {
 		unsigned long	marks[XA_MAX_MARKS][XA_MARK_LONGS];
 	};
 #ifdef CONFIG_MEMCG
-	struct objcg_maps	objcg_maps;	/* Owner of each shadow slot */
+	/* Exclusive owner of every shadow slot; pinned until the node is freed. */
+	struct obj_cgroup *objcg_owner;
+	/* Only slots owned by a different cgroup have a map. */
+	struct objcg_maps	objcg_maps;
 #endif
 };
 
@@ -1515,10 +1518,21 @@ static inline void xas_set_objcg(struct xa_state *xas,
  */
 static inline struct obj_cgroup *xas_get_objcg(const struct xa_state *xas)
 {
+	struct obj_cgroup *objcg;
+
 	if (!xas_is_node(xas))
 		return NULL;
-	return objcg_maps_get(&xas->xa_node->objcg_maps, xas->xa_offset);
+	if (!objcg_maps_empty(&xas->xa_node->objcg_maps)) {
+		objcg = objcg_maps_get(&xas->xa_node->objcg_maps,
+				       xas->xa_offset);
+		if (objcg)
+			return objcg;
+	}
+	return READ_ONCE(xas->xa_node->objcg_owner);
 }
+
+/* Called from radix_tree_node_rcu_free(), i.e. after the RCU grace period. */
+void xa_node_put_objcg(struct xa_node *node);
 #else
 static inline void xas_set_objcg(struct xa_state *xas,
 				 struct obj_cgroup *objcg)
@@ -1528,6 +1542,10 @@ static inline void xas_set_objcg(struct xa_state *xas,
 static inline struct obj_cgroup *xas_get_objcg(const struct xa_state *xas)
 {
 	return NULL;
+}
+
+static inline void xa_node_put_objcg(struct xa_node *node)
+{
 }
 #endif
 

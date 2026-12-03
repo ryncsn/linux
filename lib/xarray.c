@@ -9,6 +9,7 @@
 #include <linux/bitmap.h>
 #include <linux/export.h>
 #include <linux/list.h>
+#include <linux/memcontrol.h>
 #include <linux/slab.h>
 #include <linux/xarray.h>
 
@@ -262,6 +263,16 @@ static void xa_node_free(struct xa_node *node)
 	node->array = XA_RCU_FREE;
 	call_rcu(&node->rcu_head, radix_tree_node_rcu_free);
 }
+
+#ifdef CONFIG_MEMCG
+void xa_node_put_objcg(struct xa_node *node)
+{
+	if (node->objcg_owner) {
+		obj_cgroup_put(node->objcg_owner);
+		node->objcg_owner = NULL;
+	}
+}
+#endif
 
 /*
  * xas_destroy() - Free any resources allocated during the XArray operation.
@@ -777,25 +788,36 @@ static void update_node(struct xa_state *xas, struct xa_node *node,
 }
 
 /*
- * Value entries can be shadow entries, whose owning memcg is recorded in
- * the node's objcg_maps rather than packed into the entry itself.  Keep the
- * bitmap in step with the slots as xas_store() replaces them.
+ * A shadow's cgroup is recorded in the node, not packed into the entry.
+ * Most nodes hold shadows of a single cgroup; those are covered by
+ * node->objcg_owner and need no objcg_map at all.  Only slots owned by a
+ * different cgroup get an exception map.
  */
 #ifdef CONFIG_MEMCG
 static void xas_update_objcg(struct xa_state *xas, struct xa_node *node,
 			     unsigned int offset, void *old, bool shadow)
 {
 	struct obj_cgroup *objcg = xas->xa_objcg;
+	struct objcg_maps *maps;
 
 	if (!node)
 		return;
+	maps = &node->objcg_maps;
 
-	if (xa_is_value(old) || xa_is_sibling(old))
-		objcg_maps_clear(&node->objcg_maps, offset, XA_CHUNK_SIZE);
-	/* Sibling slots of a shadow belong to it just as much as the head. */
-	if (objcg && shadow)
-		objcg_maps_set(&node->objcg_maps, offset, objcg, XA_CHUNK_SIZE,
+	if ((xa_is_value(old) || xa_is_sibling(old)) &&
+	    !objcg_maps_empty(maps))
+		objcg_maps_clear(maps, offset, XA_CHUNK_SIZE);
+
+	if (!shadow || !objcg)
+		return;
+
+	if (!node->objcg_owner) {
+		node->objcg_owner = objcg;
+		obj_cgroup_get(objcg);
+	} else if (node->objcg_owner != objcg) {
+		objcg_maps_set(maps, offset, objcg, XA_CHUNK_SIZE,
 			       GFP_NOWAIT | __GFP_NOWARN);
+	}
 }
 #else
 static inline void xas_update_objcg(struct xa_state *xas, struct xa_node *node,

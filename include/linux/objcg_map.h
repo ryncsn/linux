@@ -49,11 +49,78 @@ struct objcg_maps {
 	struct objcg_map *head;
 };
 
-int objcg_maps_set(struct objcg_maps *maps, unsigned int bit,
-		   struct obj_cgroup *objcg, unsigned int nbits, gfp_t gfp);
-void objcg_maps_clear(struct objcg_maps *maps, unsigned int bit,
-		      unsigned int nbits);
+int __objcg_maps_set(struct objcg_maps *maps, unsigned int bit,
+		     struct obj_cgroup *objcg, unsigned int nbits, gfp_t gfp);
+void __objcg_maps_clear(struct objcg_maps *maps, unsigned int bit,
+			unsigned int nbits);
+void __objcg_maps_clear_last(struct objcg_maps *maps);
+struct obj_cgroup *__objcg_maps_get(const struct objcg_maps *maps,
+				    unsigned int bit);
 void objcg_maps_destroy(struct objcg_maps *maps);
+
+/**
+ * objcg_maps_empty - no ownership records
+ * @maps: the container's records
+ */
+static inline bool objcg_maps_empty(const struct objcg_maps *maps)
+{
+	return !READ_ONCE(maps->head);
+}
+
+/**
+ * objcg_maps_set - record @objcg as owner of slot @bit
+ * @maps: the container's records
+ * @bit: the slot to record
+ * @objcg: the object cgroup owning the slot
+ * @nbits: the number of slots of the container
+ * @gfp: allocation flags, used only if a new map is needed
+ *
+ * The caller must hold the container lock.  Allocation is best effort:
+ * failure leaves the slot unrecorded.
+ *
+ * Return: %0 on success, %-ENOMEM if a new map was needed and could not be
+ * obtained.
+ */
+static inline int objcg_maps_set(struct objcg_maps *maps, unsigned int bit,
+				 struct obj_cgroup *objcg, unsigned int nbits,
+				 gfp_t gfp)
+{
+	struct objcg_map *map = READ_ONCE(maps->head);
+
+	if (map && !READ_ONCE(map->next) && map->objcg == objcg) {
+		__set_bit(bit, map->bitmap);
+		return 0;
+	}
+	return __objcg_maps_set(maps, bit, objcg, nbits, gfp);
+}
+
+/**
+ * objcg_maps_clear - clear the ownership record of slot @bit
+ * @maps: the container's records
+ * @bit: the slot to clear, it may have no record
+ * @nbits: the number of slots of the container
+ *
+ * The caller must hold the container lock.  The map is freed and its objcg
+ * reference is dropped once its last slot is cleared.
+ */
+static inline void objcg_maps_clear(struct objcg_maps *maps, unsigned int bit,
+				    unsigned int nbits)
+{
+	struct objcg_map *map = READ_ONCE(maps->head);
+
+	if (!map)
+		return;
+	if (!READ_ONCE(map->next)) {
+		if (!test_bit(bit, map->bitmap))
+			return;
+		__clear_bit(bit, map->bitmap);
+		if (!bitmap_empty(map->bitmap, nbits))
+			return;
+		__objcg_maps_clear_last(maps);
+		return;
+	}
+	__objcg_maps_clear(maps, bit, nbits);
+}
 
 /**
  * objcg_maps_get - get the object cgroup owning slot @bit
@@ -61,8 +128,9 @@ void objcg_maps_destroy(struct objcg_maps *maps);
  * @bit: the slot to look up
  *
  * The caller must hold the container lock, or look the slot up without one by
- * being in an RCU read-side critical section.  Walking the chain without a
- * lock is safe because of how a map is removed:
+ * being in an RCU read-side critical section, which is what the shadow record
+ * readers do.  Walking the chain is safe without a lock because of how a map
+ * is removed:
  *
  *  - An unlink rewrites the link that pointed at the map, leaves @next alone
  *    and only then queues the map's RCU callback.  A reader that already
@@ -80,8 +148,17 @@ void objcg_maps_destroy(struct objcg_maps *maps);
  *
  * Return: the object cgroup owning @bit, %NULL if the slot has no record.
  */
-struct obj_cgroup *objcg_maps_get(const struct objcg_maps *maps,
-				  unsigned int bit);
+static inline struct obj_cgroup *objcg_maps_get(const struct objcg_maps *maps,
+						unsigned int bit)
+{
+	struct objcg_map *map = READ_ONCE(maps->head);
+
+	if (!map)
+		return NULL;
+	if (!READ_ONCE(map->next))
+		return test_bit(bit, map->bitmap) ? READ_ONCE(map->objcg) : NULL;
+	return __objcg_maps_get(maps, bit);
+}
 
 #else /* !CONFIG_MEMCG */
 
@@ -107,6 +184,11 @@ static inline struct obj_cgroup *objcg_maps_get(const struct objcg_maps *maps,
 						unsigned int bit)
 {
 	return NULL;
+}
+
+static inline bool objcg_maps_empty(const struct objcg_maps *maps)
+{
+	return true;
 }
 
 #endif /* CONFIG_MEMCG */
