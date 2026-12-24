@@ -3712,37 +3712,6 @@ static int should_skip_vma(unsigned long start, unsigned long end, struct mm_wal
 	return !mapping->a_ops->read_folio;
 }
 
-/*
- * Some userspace memory allocators map many single-page VMAs. Instead of
- * returning back to the PGD table for each of such VMAs, finish an entire PMD
- * table to reduce zigzags and improve cache performance.
- */
-static bool get_next_vma(unsigned long mask, unsigned long size, struct mm_walk *args,
-			 unsigned long *vm_start, unsigned long *vm_end)
-{
-	unsigned long start = round_up(*vm_end, size);
-	unsigned long end = (start | ~mask) + 1;
-	VMA_ITERATOR(vmi, args->mm, start);
-
-	VM_WARN_ON_ONCE(mask & size);
-	VM_WARN_ON_ONCE((start & mask) != (*vm_start & mask));
-
-	for_each_vma(vmi, args->vma) {
-		if (end && end <= args->vma->vm_start)
-			return false;
-
-		if (should_skip_vma(args->vma->vm_start, args->vma->vm_end, args))
-			continue;
-
-		*vm_start = max(start, args->vma->vm_start);
-		*vm_end = min(end - 1, args->vma->vm_end - 1) + 1;
-
-		return true;
-	}
-
-	return false;
-}
-
 static unsigned long get_pte_pfn(pte_t pte, struct vm_area_struct *vma, unsigned long addr,
 				 struct pglist_data *pgdat)
 {
@@ -3896,101 +3865,45 @@ static int scan_pte_range(pte_t *pte, unsigned long start, unsigned long end,
 	return young;
 }
 
-static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
-			   struct mm_walk *args)
+static void flush_pmd_batch(struct mm_walk *args)
 {
-	pte_t *pte;
-	spinlock_t *ptl;
-	int total = 0;
-	int young = 0;
-	struct lru_gen_mm_walk *walk = args->private;
-	pmd_t pmdval;
-
-	pte = pte_offset_map_rw_nolock(args->mm, pmd, start & PMD_MASK, &pmdval, &ptl);
-	if (!pte)
-		return false;
-
-	if (!spin_trylock(ptl)) {
-		pte_unmap(pte);
-		return true;
-	}
-
-	if (unlikely(!pmd_same(pmdval, pmdp_get_lockless(pmd)))) {
-		pte_unmap_unlock(pte, ptl);
-		return false;
-	}
-
-	lazy_mmu_mode_enable();
-restart:
-	total += (end - start) >> PAGE_SHIFT;
-	young += scan_pte_range(pte + pte_index(start), start, end,
-				args->vma, walk->lruvec, walk);
-
-	if (pte_index(end) && get_next_vma(PMD_MASK, PAGE_SIZE, args, &start, &end))
-		goto restart;
-
-	lazy_mmu_mode_disable();
-	pte_unmap_unlock(pte, ptl);
-
-	walk->mm_stats[MM_LEAF_TOTAL] += total;
-	walk->mm_stats[MM_LEAF_YOUNG] += young;
-
-	return suitable_to_scan(total, young);
-}
-
-static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area_struct *vma,
-				  struct mm_walk *args, unsigned long *bitmap, unsigned long *first)
-{
-	int i;
-	bool dirty;
-	pmd_t *pmd;
-	spinlock_t *ptl;
+	int i = 0;
+	bool dirty = false;
 	struct folio *last = NULL;
 	struct lru_gen_mm_walk *walk = args->private;
+	struct vm_area_struct *vma = args->vma;
 	struct mem_cgroup *memcg = lruvec_memcg(walk->lruvec);
 	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
+	pmd_t *pmd = walk->pmd_batch;
+	unsigned long first = walk->pmd_first;
+	spinlock_t *ptl;
 
-	VM_WARN_ON_ONCE(pud_leaf(*pud));
-
-	/* try to batch at most 1+MIN_LRU_BATCH+1 entries */
-	if (*first == -1) {
-		*first = addr;
-		bitmap_zero(bitmap, MIN_LRU_BATCH);
+	if (!pmd)
 		return;
-	}
 
-	i = addr == -1 ? 0 : pmd_index(addr) - pmd_index(*first);
-	if (i && i <= MIN_LRU_BATCH) {
-		__set_bit(i - 1, bitmap);
-		return;
-	}
-
-	pmd = pmd_offset(pud, *first);
-
+	walk->pmd_batch = NULL;
 	ptl = pmd_lockptr(args->mm, pmd);
 	if (!spin_trylock(ptl))
-		goto done;
+		return;
 
 	lazy_mmu_mode_enable();
-
 	do {
+		unsigned long addr = i ? (first & PMD_MASK) + i * PMD_SIZE : first;
 		unsigned long pfn;
 		struct folio *folio;
+		pmd_t val = pmdp_get(pmd + i);
 
-		/* don't round down the first address */
-		addr = i ? (*first & PMD_MASK) + i * PMD_SIZE : *first;
-
-		if (!pmd_present(pmd[i]))
+		if (!pmd_present(val))
 			goto next;
 
-		if (!pmd_trans_huge(pmd[i])) {
+		if (!pmd_trans_huge(val)) {
 			if (!walk->force_scan && should_clear_pmd_young() &&
 			    !mm_has_notifiers(args->mm))
 				pmdp_test_and_clear_young(vma, addr, pmd + i);
 			goto next;
 		}
 
-		pfn = get_pmd_pfn(pmd[i], vma, addr, pgdat);
+		pfn = get_pmd_pfn(val, vma, addr, pgdat);
 		if (pfn == -1)
 			goto next;
 
@@ -4003,169 +3916,208 @@ static void walk_pmd_range_locked(pud_t *pud, unsigned long addr, struct vm_area
 
 		if (last != folio) {
 			walk_update_folio(walk, vma, walk->lruvec, last, dirty);
-
 			last = folio;
 			dirty = false;
 		}
 
-		if (pmd_dirty(pmd[i]))
+		if (pmd_dirty(val))
 			dirty = true;
 
 		walk->mm_stats[MM_LEAF_YOUNG]++;
 next:
-		i = i > MIN_LRU_BATCH ? 0 : find_next_bit(bitmap, MIN_LRU_BATCH, i) + 1;
+		i = find_next_bit(walk->pmd_bitmap, MIN_LRU_BATCH, i) + 1;
 	} while (i <= MIN_LRU_BATCH);
 
 	walk_update_folio(walk, vma, walk->lruvec, last, dirty);
-
 	lazy_mmu_mode_disable();
 	spin_unlock(ptl);
-done:
-	*first = -1;
 }
 
-static void walk_pmd_range(pud_t *pud, unsigned long start, unsigned long end,
-			   struct mm_walk *args)
+static void queue_pmd_batch(struct mm_walk *args, pmd_t *pmd, unsigned long addr)
 {
-	int i;
-	pmd_t *pmd;
-	unsigned long next;
-	unsigned long addr;
-	struct vm_area_struct *vma;
-	DECLARE_BITMAP(bitmap, MIN_LRU_BATCH);
-	unsigned long first = -1;
 	struct lru_gen_mm_walk *walk = args->private;
-	struct lru_gen_mm_state *mm_state = get_mm_state(walk->lruvec);
 
-	VM_WARN_ON_ONCE(pud_leaf(*pud));
+	if (walk->pmd_batch) {
+		unsigned long i = pmd_index(addr) - pmd_index(walk->pmd_first);
 
-	/*
-	 * Finish an entire PMD in two passes: the first only reaches to PTE
-	 * tables to avoid taking the PMD lock; the second, if necessary, takes
-	 * the PMD lock to clear the accessed bit in PMD entries.
-	 */
-	pmd = pmd_offset(pud, start & PUD_MASK);
-restart:
-	/* walk_pte_range() may call get_next_vma() */
-	vma = args->vma;
-	for (i = pmd_index(start), addr = start; addr != end; i++, addr = next) {
-		pmd_t val = pmdp_get_lockless(pmd + i);
-
-		next = pmd_addr_end(addr, end);
-
-		if (!pmd_present(val) || is_huge_zero_pmd(val)) {
-			walk->mm_stats[MM_LEAF_TOTAL]++;
-			continue;
+		if (!((addr ^ walk->pmd_first) & PUD_MASK) && i && i <= MIN_LRU_BATCH) {
+			__set_bit(i - 1, walk->pmd_bitmap);
+			return;
 		}
-
-		if (pmd_trans_huge(val)) {
-			struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
-			unsigned long pfn = get_pmd_pfn(val, vma, addr, pgdat);
-
-			walk->mm_stats[MM_LEAF_TOTAL]++;
-
-			if (pfn != -1)
-				walk_pmd_range_locked(pud, addr, vma, args, bitmap, &first);
-			continue;
-		}
-
-		if (!walk->force_scan && should_clear_pmd_young() &&
-		    !mm_has_notifiers(args->mm)) {
-			if (!pmd_young(val))
-				continue;
-
-			walk_pmd_range_locked(pud, addr, vma, args, bitmap, &first);
-		}
-
-		if (!walk->force_scan && !test_bloom_filter(mm_state, walk->seq, pmd + i))
-			continue;
-
-		walk->mm_stats[MM_NONLEAF_FOUND]++;
-
-		if (!walk_pte_range(pmd + i, addr, next, args))
-			continue;
-
-		walk->mm_stats[MM_NONLEAF_ADDED]++;
-
-		/* carry over to the next generation */
-		update_bloom_filter(mm_state, walk->seq + 1, pmd + i);
+		flush_pmd_batch(args);
 	}
 
-	walk_pmd_range_locked(pud, -1, vma, args, bitmap, &first);
-
-	if (i < PTRS_PER_PMD && get_next_vma(PUD_MASK, PMD_SIZE, args, &start, &end))
-		goto restart;
+	walk->pmd_batch = pmd;
+	walk->pmd_first = addr;
+	bitmap_zero(walk->pmd_bitmap, MIN_LRU_BATCH);
 }
 
-static int walk_pud_range(p4d_t *p4d, unsigned long start, unsigned long end,
-			  struct mm_walk *args)
+static bool should_abort_walk(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 {
-	int i;
-	pud_t *pud;
-	unsigned long addr;
-	unsigned long next;
+	DEFINE_MAX_SEQ(walk->lruvec);
+
+	return walk->seq != max_seq || !atomic_read(&mm->mm_users) ||
+	       mm_flags_test(MMF_UNSTABLE, mm);
+}
+
+static int lru_gen_pte_hole(unsigned long addr, unsigned long next,
+			    int depth, struct mm_walk *args)
+{
 	struct lru_gen_mm_walk *walk = args->private;
 
-	VM_WARN_ON_ONCE(p4d_leaf(*p4d));
+	if (depth == 3 || (PTRS_PER_PMD == 1 && depth >= 0))
+		walk->mm_stats[MM_LEAF_TOTAL]++;
 
-	pud = pud_offset(p4d, start & P4D_MASK);
-restart:
-	for (i = pud_index(start), addr = start; addr != end; i++, addr = next) {
-		pud_t val = pudp_get(pud + i);
+	return 0;
+}
 
-		next = pud_addr_end(addr, end);
+static int lru_gen_pud_entry(pud_t *pud, unsigned long addr,
+			     unsigned long next, struct mm_walk *args)
+{
+	struct lru_gen_mm_walk *walk = args->private;
+	pud_t val = pudp_get(pud);
 
-		if (!pud_present(val) || WARN_ON_ONCE(pud_leaf(val)))
-			continue;
-
-		walk_pmd_range(pud + i, addr, next, args);
-
-		if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
-			end = (addr | ~PUD_MASK) + 1;
-			goto done;
-		}
-	}
-
-	if (i < PTRS_PER_PUD && get_next_vma(P4D_MASK, PUD_SIZE, args, &start, &end))
-		goto restart;
-
-	end = round_up(end, P4D_SIZE);
-done:
-	if (!end || !args->vma)
+	if (should_abort_walk(args->mm, walk))
 		return 1;
 
-	walk->next_addr = max(end, args->vma->vm_start);
+	if (need_resched() || walk->batched >= MAX_LRU_BATCH) {
+		walk->next_addr = addr;
+		return -EAGAIN;
+	}
 
-	return -EAGAIN;
+	if (!pud_present(val) || WARN_ON_ONCE(pud_leaf(val)))
+		args->action = ACTION_CONTINUE;
+
+	return 0;
+}
+
+static int lru_gen_pmd_entry(pmd_t *pmd, unsigned long addr,
+			     unsigned long next, struct mm_walk *args)
+{
+	struct lru_gen_mm_walk *walk = args->private;
+	struct lru_gen_mm_state *mm_state = get_mm_state(walk->lruvec);
+	unsigned long pmd_end = pmd_addr_end(addr, args->walk_end);
+	pmd_t val = pmdp_get_lockless(pmd);
+	struct vma_iterator vmi;
+	struct vma_rcu_iter rvmi;
+	int total = 0, young = 0;
+	int err = 0;
+	spinlock_t *ptl;
+	pte_t *pte;
+	pmd_t pmdval;
+
+	args->action = ACTION_CONTINUE;
+
+	if (!pmd_present(val) || is_huge_zero_pmd(val)) {
+		walk->mm_stats[MM_LEAF_TOTAL]++;
+		return 0;
+	}
+
+	if (pmd_trans_huge(val)) {
+		struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
+
+		walk->mm_stats[MM_LEAF_TOTAL]++;
+		if (get_pmd_pfn(val, args->vma, addr, pgdat) != -1)
+			queue_pmd_batch(args, pmd, addr);
+		return 0;
+	}
+
+	if (!walk->force_scan && should_clear_pmd_young() &&
+	    !mm_has_notifiers(args->mm)) {
+		if (!pmd_young(val))
+			return 0;
+		queue_pmd_batch(args, pmd, addr);
+	}
+
+	if (!walk->force_scan && !test_bloom_filter(mm_state, walk->seq, pmd))
+		return 0;
+
+	walk->mm_stats[MM_NONLEAF_FOUND]++;
+
+	/*
+	 * Flush pending PMD updates before taking the PTE lock, because
+	 * mm_walk_next_vma_rcu() below may invoke post_vma while PTL is held.
+	 */
+	if (next < pmd_end)
+		flush_pmd_batch(args);
+
+	pte = pte_offset_map_rw_nolock(args->mm, pmd, addr & PMD_MASK, &pmdval, &ptl);
+	if (!pte)
+		return 0;
+
+	if (!spin_trylock(ptl)) {
+		pte_unmap(pte);
+		goto keep_bloom;
+	}
+
+	if (unlikely(!pmd_same(pmdval, pmdp_get_lockless(pmd)))) {
+		pte_unmap_unlock(pte, ptl);
+		return 0;
+	}
+
+	lazy_mmu_mode_enable();
+	if (next < pmd_end)
+		vma_rcu_iter_init(&rvmi, args->mm, &vmi, next);
+	for (;;) {
+		unsigned long end;
+
+		total += (next - addr) >> PAGE_SHIFT;
+		young += scan_pte_range(pte + pte_index(addr), addr, next,
+					args->vma, walk->lruvec, walk);
+		if (next >= pmd_end)
+			break;
+
+		err = mm_walk_next_vma_rcu(args, &rvmi, &next, &end, pmd_end);
+		if (err <= 0) {
+			if (!err && next < pmd_end)
+				args->next_addr = next;
+			break;
+		}
+		err = 0;
+		addr = next;
+		next = end;
+	}
+	lazy_mmu_mode_disable();
+	pte_unmap_unlock(pte, ptl);
+
+	walk->mm_stats[MM_LEAF_TOTAL] += total;
+	walk->mm_stats[MM_LEAF_YOUNG] += young;
+
+	if (err)
+		return err;
+
+	/*
+	 * Carry the PMD over to the next generation's Bloom filter if we
+	 * stopped mid-PMD on VMA contention or found enough young PTEs.
+	 */
+	if (args->next_addr || suitable_to_scan(total, young)) {
+keep_bloom:
+		walk->mm_stats[MM_NONLEAF_ADDED]++;
+		update_bloom_filter(mm_state, walk->seq + 1, pmd);
+	}
+
+	return 0;
 }
 
 static void walk_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 {
 	static const struct mm_walk_ops mm_walk_ops = {
 		.test_walk = should_skip_vma,
-		.p4d_entry = walk_pud_range,
-		.walk_lock = PGWALK_RDLOCK,
+		.pud_entry = lru_gen_pud_entry,
+		.pmd_entry = lru_gen_pmd_entry,
+		.pte_hole = lru_gen_pte_hole,
+		.post_vma = flush_pmd_batch,
+		.walk_lock = PGWALK_VMA_RDLOCK_TRY,
 	};
 	int err;
-	struct lruvec *lruvec = walk->lruvec;
 
 	walk->next_addr = FIRST_USER_ADDRESS;
 
 	do {
-		DEFINE_MAX_SEQ(lruvec);
-
-		err = -EBUSY;
-
-		/* another thread might have called inc_max_seq() */
-		if (walk->seq != max_seq)
+		if (should_abort_walk(mm, walk))
 			break;
 
-		/* the caller might be holding the lock for write */
-		if (mmap_read_trylock(mm)) {
-			err = walk_page_range(mm, walk->next_addr, ULONG_MAX, &mm_walk_ops, walk);
-
-			mmap_read_unlock(mm);
-		}
+		err = walk_page_range(mm, walk->next_addr, ULONG_MAX, &mm_walk_ops, walk);
 
 		if (walk->batched)
 			reset_batch_size(walk);
@@ -4198,6 +4150,7 @@ static void clear_mm_walk(void)
 {
 	struct lru_gen_mm_walk *walk = current->reclaim_state->mm_walk;
 
+	VM_WARN_ON_ONCE(walk && walk->pmd_batch);
 	VM_WARN_ON_ONCE(walk && memchr_inv(walk->nr_pages, 0, sizeof(walk->nr_pages)));
 	VM_WARN_ON_ONCE(walk && memchr_inv(walk->mm_stats, 0, sizeof(walk->mm_stats)));
 	VM_WARN_ON_ONCE(walk && memchr_inv(walk->nr_activated, 0, sizeof(walk->nr_activated)));

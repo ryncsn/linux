@@ -169,6 +169,11 @@ PTEs. When multiple page table walkers iterate the same list, each of
 them gets a unique ``mm_struct``, and therefore they can run in
 parallel.
 
+A page table walker holds the per-VMA read lock of the VMA it walks,
+not ``mmap_lock``, so a writer to an ``mm_struct`` only waits for the
+walk of the VMA it modifies. It skips a VMA that it cannot lock
+instead of waiting for it, and a later walk may age it.
+
 Page table walkers ignore any misplaced pages, e.g., if an
 ``mm_struct`` was migrated, pages left in the previous memcg will be
 ignored when the current memcg is under reclaim. Similarly, page table

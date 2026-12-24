@@ -661,16 +661,20 @@ struct lru_gen_mm_walk {
 	unsigned long seq;
 	/* the next address within an mm to scan */
 	unsigned long next_addr;
-	/* to batch activated pages */
-	int nr_activated[ANON_AND_FILE][MAX_NR_ZONES];
-	/* to batch promoted pages */
-	int nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
+	/* batched PMD entries pending PMD lock */
+	pmd_t *pmd_batch;
+	unsigned long pmd_first;
+	DECLARE_BITMAP(pmd_bitmap, MIN_LRU_BATCH);
 	/* to batch the mm stats */
 	int mm_stats[NR_MM_STATS];
 	/* total batched items */
 	int batched;
 	int swappiness;
 	bool force_scan;
+	/* to batch activated pages */
+	int nr_activated[ANON_AND_FILE][MAX_NR_ZONES];
+	/* to batch promoted pages */
+	int nr_pages[MAX_NR_GENS][ANON_AND_FILE][MAX_NR_ZONES];
 };
 
 /*
