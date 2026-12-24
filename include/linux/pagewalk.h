@@ -16,6 +16,8 @@ enum page_walk_lock {
 	PGWALK_WRLOCK_VERIFY = 2,
 	/* vma is expected to be already read-locked during the walk */
 	PGWALK_VMA_RDLOCK_VERIFY = 3,
+	/* vmas are trylocked for read under RCU without holding mmap_lock */
+	PGWALK_VMA_RDLOCK_TRY = 4,
 };
 
 /**
@@ -115,6 +117,8 @@ enum page_walk_action {
  * @action:	next action to perform (see enum page_walk_action)
  * @no_vma:	walk ignoring vmas (vma will always be NULL)
  * @private:	private data for callbacks' usage
+ * @walk_end:	upper bound of the overall walk (PGWALK_VMA_RDLOCK_TRY only)
+ * @next_addr:	internal resume cursor for PGWALK_VMA_RDLOCK_TRY
  *
  * (see the comment on walk_page_range() for more details)
  */
@@ -126,6 +130,8 @@ struct mm_walk {
 	enum page_walk_action action;
 	bool no_vma;
 	void *private;
+	unsigned long walk_end;
+	unsigned long next_addr;
 };
 
 int walk_page_range(struct mm_struct *mm, unsigned long start,
