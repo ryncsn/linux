@@ -550,7 +550,8 @@ static inline void vma_rcu_iter_init(struct vma_rcu_iter *rvmi,
 struct vm_area_struct *lock_next_vma(struct vma_rcu_iter *rvmi,
 				     unsigned long from_addr);
 struct vm_area_struct *trylock_next_vma(struct vma_rcu_iter *rvmi,
-					unsigned long from_addr);
+					unsigned long from_addr,
+					unsigned long end);
 
 /*
  * The end of the range occupied by the VMA the iterator looked at last. Meant
