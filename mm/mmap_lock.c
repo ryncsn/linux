@@ -473,7 +473,8 @@ static bool vma_rcu_iter_may_have_skipped(const struct vma_rcu_iter *rvmi,
  *
  * Context: The RCU read lock must be held.
  *
- * Return: The read-locked VMA, NULL if there are no more VMAs, or
+ * Return: The read-locked VMA, NULL if there are no more VMAs or the mm is
+ * exiting, or
  *
  * ERR_PTR(-EBUSY) if the next VMA is write-locked, or ERR_PTR(-EOVERFLOW) if it
  * has too many readers. The iterator is left at that VMA, so the caller may
@@ -491,6 +492,13 @@ struct vm_area_struct *trylock_next_vma(struct vma_rcu_iter *rvmi,
 
 	RCU_LOCKDEP_WARN(!rcu_read_lock_held(), "no rcu read lock held");
 retry:
+	/*
+	 * Callers holding only mmgrab() can race with exit_mmap(). Bail out
+	 * once mm_users drops to zero so tear_down_vmas() detaching VMAs from
+	 * the still-populated tree cannot loop here.
+	 */
+	if (unlikely(!atomic_read(&mm->mm_users)))
+		return NULL;
 	/* Only trust the iterator's position if the tree cannot have changed. */
 	if (vma_rcu_iter_maybe_changed(rvmi)) {
 		vma_iter_set(vmi, from_addr);

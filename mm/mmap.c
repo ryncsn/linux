@@ -1329,7 +1329,10 @@ void exit_mmap(struct mm_struct *mm)
 	mm_flags_set(MMF_OOM_SKIP, mm);
 	mmap_write_lock(mm);
 	unmap.mm_wr_locked = true;
-	mt_clear_in_rcu(&mm->mm_mt);
+	/*
+	 * Keep mm->mm_mt in RCU mode so lockless VMA walks holding only
+	 * mmgrab() remain safe until __mt_destroy() frees nodes via RCU.
+	 */
 	unmap_pgtable_init(&unmap, &vmi);
 	free_pgtables(&tlb, &unmap);
 	tlb_finish_mmu(&tlb);
