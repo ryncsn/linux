@@ -3844,21 +3844,66 @@ static void walk_update_folio(struct lru_gen_mm_walk *walk, struct vm_area_struc
 	}
 }
 
+static int scan_pte_range(pte_t *pte, unsigned long start, unsigned long end,
+			  struct vm_area_struct *vma, struct lruvec *lruvec,
+			  struct lru_gen_mm_walk *walk)
+{
+	bool dirty = false;
+	int young = 0;
+	unsigned int nr;
+	unsigned long addr;
+	struct folio *last = NULL;
+	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
+	struct pglist_data *pgdat = lruvec_pgdat(lruvec);
+
+	for (addr = start; addr != end; pte += nr, addr += nr * PAGE_SIZE) {
+		unsigned long pfn;
+		struct folio *folio;
+		pte_t ptent = ptep_get(pte);
+
+		nr = 1;
+		pfn = get_pte_pfn(ptent, vma, addr, pgdat);
+		if (pfn == -1)
+			continue;
+
+		folio = get_pfn_folio(pfn, memcg, pgdat);
+		if (!folio)
+			continue;
+
+		if (folio_test_large(folio))
+			nr = folio_pte_batch_flags(folio, NULL, pte, &ptent,
+						   (end - addr) >> PAGE_SHIFT,
+						   FPB_MERGE_YOUNG_DIRTY);
+
+		if (!test_and_clear_young_ptes_notify(vma, addr, pte, nr))
+			continue;
+
+		if (last != folio) {
+			walk_update_folio(walk, vma, lruvec, last, dirty);
+
+			last = folio;
+			dirty = false;
+		}
+
+		if (pte_dirty(ptent))
+			dirty = true;
+
+		young += nr;
+	}
+
+	walk_update_folio(walk, vma, lruvec, last, dirty);
+
+	return young;
+}
+
 static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 			   struct mm_walk *args)
 {
-	int i;
-	bool dirty;
 	pte_t *pte;
 	spinlock_t *ptl;
-	unsigned long addr;
 	int total = 0;
 	int young = 0;
-	struct folio *last = NULL;
 	struct lru_gen_mm_walk *walk = args->private;
-	struct mem_cgroup *memcg = lruvec_memcg(walk->lruvec);
-	struct pglist_data *pgdat = lruvec_pgdat(walk->lruvec);
-	unsigned int nr;
 	pmd_t pmdval;
 
 	pte = pte_offset_map_rw_nolock(args->mm, pmd, start & PMD_MASK, &pmdval, &ptl);
@@ -3877,58 +3922,18 @@ static bool walk_pte_range(pmd_t *pmd, unsigned long start, unsigned long end,
 
 	lazy_mmu_mode_enable();
 restart:
-	for (i = pte_index(start), addr = start; addr != end; i += nr, addr += nr * PAGE_SIZE) {
-		unsigned long pfn;
-		struct folio *folio;
-		pte_t *cur_pte = pte + i;
-		pte_t ptent = ptep_get(cur_pte);
+	total += (end - start) >> PAGE_SHIFT;
+	young += scan_pte_range(pte + pte_index(start), start, end,
+				args->vma, walk->lruvec, walk);
 
-		nr = 1;
-		total++;
-		walk->mm_stats[MM_LEAF_TOTAL]++;
-
-		pfn = get_pte_pfn(ptent, args->vma, addr, pgdat);
-		if (pfn == -1)
-			continue;
-
-		folio = get_pfn_folio(pfn, memcg, pgdat);
-		if (!folio)
-			continue;
-
-		if (folio_test_large(folio)) {
-			const unsigned int max_nr = (end - addr) >> PAGE_SHIFT;
-
-			nr = folio_pte_batch_flags(folio, NULL, cur_pte, &ptent,
-						   max_nr, FPB_MERGE_YOUNG_DIRTY);
-			total += nr - 1;
-			walk->mm_stats[MM_LEAF_TOTAL] += nr - 1;
-		}
-
-		if (!test_and_clear_young_ptes_notify(args->vma, addr, cur_pte, nr))
-			continue;
-
-		if (last != folio) {
-			walk_update_folio(walk, args->vma, walk->lruvec, last, dirty);
-
-			last = folio;
-			dirty = false;
-		}
-
-		if (pte_dirty(ptent))
-			dirty = true;
-
-		young += nr;
-		walk->mm_stats[MM_LEAF_YOUNG] += nr;
-	}
-
-	walk_update_folio(walk, args->vma, walk->lruvec, last, dirty);
-	last = NULL;
-
-	if (i < PTRS_PER_PTE && get_next_vma(PMD_MASK, PAGE_SIZE, args, &start, &end))
+	if (pte_index(end) && get_next_vma(PMD_MASK, PAGE_SIZE, args, &start, &end))
 		goto restart;
 
 	lazy_mmu_mode_disable();
 	pte_unmap_unlock(pte, ptl);
+
+	walk->mm_stats[MM_LEAF_TOTAL] += total;
+	walk->mm_stats[MM_LEAF_YOUNG] += young;
 
 	return suitable_to_scan(total, young);
 }
@@ -4593,12 +4598,9 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
  */
 bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 {
-	int i;
-	bool dirty;
 	unsigned long start;
 	unsigned long end;
 	struct lru_gen_mm_walk *walk;
-	struct folio *last = NULL;
 	int young = nr;
 	pte_t *pte = pvmw->pte;
 	unsigned long addr = pvmw->address;
@@ -4649,50 +4651,12 @@ bool lru_gen_look_around(struct page_vma_mapped_walk *pvmw, unsigned int nr)
 	lazy_mmu_mode_enable();
 
 	pte -= (addr - start) / PAGE_SIZE;
-
-	for (i = 0, addr = start; addr != end;
-	     i += nr, pte += nr, addr += nr * PAGE_SIZE) {
-		unsigned long pfn;
-		pte_t ptent = ptep_get(pte);
-
-		nr = 1;
-		pfn = get_pte_pfn(ptent, vma, addr, pgdat);
-		if (pfn == -1)
-			continue;
-
-		folio = get_pfn_folio(pfn, memcg, pgdat);
-		if (!folio)
-			continue;
-
-		if (folio_test_large(folio)) {
-			const unsigned int max_nr = (end - addr) >> PAGE_SHIFT;
-
-			nr = folio_pte_batch_flags(folio, NULL, pte, &ptent,
-						   max_nr, FPB_MERGE_YOUNG_DIRTY);
-		}
-
-		if (!test_and_clear_young_ptes_notify(vma, addr, pte, nr))
-			continue;
-
-		if (last != folio) {
-			walk_update_folio(walk, vma, lruvec, last, dirty);
-
-			last = folio;
-			dirty = false;
-		}
-
-		if (pte_dirty(ptent))
-			dirty = true;
-
-		young += nr;
-	}
-
-	walk_update_folio(walk, vma, lruvec, last, dirty);
+	young += scan_pte_range(pte, start, end, vma, lruvec, walk);
 
 	lazy_mmu_mode_disable();
 
 	/* feedback from rmap walkers to page table walkers */
-	if (mm_state && suitable_to_scan(i, young))
+	if (mm_state && suitable_to_scan((end - start) >> PAGE_SHIFT, young))
 		update_bloom_filter(mm_state, READ_ONCE(lruvec->lrugen.max_seq),
 				    pvmw->pmd);
 
